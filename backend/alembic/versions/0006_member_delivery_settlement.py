@@ -1,7 +1,7 @@
 """add member-level delivery and payment settlement tracking
 
 Revision ID: 0006_member_delivery_settlement
-Revises: 0005_remove_order_collection_tracking
+Revises: 0005_remove_collections
 Create Date: 2026-12-05 00:00:00.000000
 """
 
@@ -10,7 +10,7 @@ import sqlalchemy as sa
 
 
 revision = "0006_member_delivery_settlement"
-down_revision = "0005_remove_order_collection_tracking"
+down_revision = "0005_remove_collections"
 branch_labels = None
 depends_on = None
 

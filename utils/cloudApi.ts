@@ -506,6 +506,8 @@ async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
 
   if (!response.ok) {
     const text = await response.text();
+    const contentType = response.headers.get('Content-Type') || '';
+    const looksLikeHtml = /text\/html/i.test(contentType) || /^\s*(?:<!doctype\s+html|<html\b)/i.test(text);
     let payload: { detail?: unknown; errors?: unknown; request_id?: unknown } | null = null;
     try {
       payload = text ? JSON.parse(text) as { detail?: unknown; errors?: unknown; request_id?: unknown } : null;
@@ -525,6 +527,15 @@ async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
     }
     if (Array.isArray(payload?.errors)) {
       throw new Error(`Invalid request (${response.status}). Please check the entered data.`);
+    }
+    if ([502, 503, 504].includes(response.status)) {
+      throw new Error('The server is temporarily unavailable. Please try again shortly.');
+    }
+    if (looksLikeHtml) {
+      throw new Error('The server returned an unexpected response. Please try again shortly.');
+    }
+    if (response.status >= 500) {
+      throw new Error('The server could not complete this request. Please try again shortly.');
     }
     throw new Error(text || `API request failed with ${response.status}`);
   }

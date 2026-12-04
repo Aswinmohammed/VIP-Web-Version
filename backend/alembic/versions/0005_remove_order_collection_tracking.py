@@ -1,6 +1,6 @@
 """remove order collection tracking
 
-Revision ID: 0005_remove_order_collection_tracking
+Revision ID: 0005_remove_collections
 Revises: 0004_order_collection_tracking
 Create Date: 2026-12-05 00:00:00.000000
 """
@@ -9,7 +9,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision = "0005_remove_order_collection_tracking"
+# Alembic's default version_num column is VARCHAR(32); keep revision IDs within that limit.
+revision = "0005_remove_collections"
 down_revision = "0004_order_collection_tracking"
 branch_labels = None
 depends_on = None
