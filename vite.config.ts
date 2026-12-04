@@ -21,7 +21,9 @@ export default defineConfig(({ mode }) => {
         outDir: 'dist',
         assetsDir: 'assets',
         emptyOutDir: true,
+        sourcemap: false,
         rollupOptions: {
+          maxParallelFileOps: 2,
           output: {
             manualChunks: {
               'react-vendor': ['react', 'react-dom'],
