@@ -199,7 +199,7 @@ class Order(UUIDPrimaryKeyMixin, TimestampMixin, BranchScopedMixin, LegacyIdMixi
     branch_rel: Mapped["Branch"] = relationship(back_populates="orders")
     items: Mapped[list["OrderItem"]] = relationship(back_populates="order", cascade="all, delete-orphan", order_by="OrderItem.item_index")
     payments: Mapped[list["Payment"]] = relationship(back_populates="order", cascade="all, delete-orphan")
-    collections: Mapped[list["OrderCollection"]] = relationship(back_populates="order", cascade="all, delete-orphan", order_by="OrderCollection.collected_at")
+    deliveries: Mapped[list["OrderDelivery"]] = relationship(back_populates="order", order_by="OrderDelivery.delivered_at")
     measurement_sets: Mapped[list["MeasurementSet"]] = relationship(back_populates="order")
 
 
@@ -231,7 +231,7 @@ class OrderItem(UUIDPrimaryKeyMixin, TimestampMixin, BranchScopedMixin, LegacyId
 
     order: Mapped["Order"] = relationship(back_populates="items")
     measurement_sets: Mapped[list["MeasurementSet"]] = relationship(back_populates="order_item")
-    collection_items: Mapped[list["OrderCollectionItem"]] = relationship(back_populates="order_item")
+    delivery_items: Mapped[list["OrderDeliveryItem"]] = relationship(back_populates="order_item")
 
 
 class MeasurementSet(UUIDPrimaryKeyMixin, TimestampMixin, BranchScopedMixin, LegacyIdMixin, Base):
@@ -269,7 +269,6 @@ class Payment(UUIDPrimaryKeyMixin, TimestampMixin, BranchScopedMixin, LegacyIdMi
     __table_args__ = (UniqueConstraint("tenant_id", "legacy_id", name="uq_payments_tenant_legacy"),)
 
     order_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("orders.id", ondelete="CASCADE"), nullable=False, index=True)
-    collection_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("order_collections.id", ondelete="SET NULL"), nullable=True, index=True)
     collector_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
     payment_date: Mapped[date] = mapped_column(Date, nullable=False)
@@ -278,42 +277,64 @@ class Payment(UUIDPrimaryKeyMixin, TimestampMixin, BranchScopedMixin, LegacyIdMi
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     order: Mapped["Order"] = relationship(back_populates="payments")
-    collection: Mapped["OrderCollection | None"] = relationship(back_populates="payments")
 
 
-class OrderCollection(UUIDPrimaryKeyMixin, TimestampMixin, BranchScopedMixin, Base):
-    __tablename__ = "order_collections"
+class OrderDelivery(UUIDPrimaryKeyMixin, TimestampMixin, BranchScopedMixin, Base):
+    __tablename__ = "order_deliveries"
     __table_args__ = (
-        Index("idx_order_collections_tenant_order_time", "tenant_id", "order_id", "collected_at"),
+        Index("idx_order_deliveries_tenant_order_time", "tenant_id", "order_id", "delivered_at"),
     )
 
-    order_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("orders.id", ondelete="CASCADE"), nullable=False, index=True)
+    order_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("orders.id", ondelete="RESTRICT"), nullable=False, index=True)
+    initiating_payment_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("payments.id", ondelete="RESTRICT"), nullable=False, index=True)
+    sub_name: Mapped[str] = mapped_column(String(255), nullable=False)
     received_by: Mapped[str] = mapped_column(String(255), nullable=False)
+    delivered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    balance_responsible_sub_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    guarantor_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    guarantor_phone: Mapped[str | None] = mapped_column(String(64), nullable=True)
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
-    collected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     recorded_by_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
 
-    order: Mapped["Order"] = relationship(back_populates="collections")
-    items: Mapped[list["OrderCollectionItem"]] = relationship(back_populates="collection", cascade="all, delete-orphan")
-    payments: Mapped[list["Payment"]] = relationship(back_populates="collection")
+    order: Mapped["Order"] = relationship(back_populates="deliveries")
+    initiating_payment: Mapped["Payment"] = relationship(foreign_keys=[initiating_payment_id])
+    items: Mapped[list["OrderDeliveryItem"]] = relationship(back_populates="delivery", cascade="all, delete-orphan")
+    payment_allocations: Mapped[list["OrderDeliveryPaymentAllocation"]] = relationship(back_populates="delivery", cascade="all, delete-orphan")
     recorded_by_user: Mapped["User | None"] = relationship(foreign_keys=[recorded_by_user_id])
 
 
-class OrderCollectionItem(UUIDPrimaryKeyMixin, BranchScopedMixin, Base):
-    __tablename__ = "order_collection_items"
+class OrderDeliveryItem(UUIDPrimaryKeyMixin, TimestampMixin, BranchScopedMixin, Base):
+    __tablename__ = "order_delivery_items"
     __table_args__ = (
-        CheckConstraint("quantity > 0", name="ck_order_collection_items_quantity_positive"),
-        UniqueConstraint("collection_id", "order_item_id", name="uq_order_collection_item_once"),
+        CheckConstraint("quantity > 0", name="ck_order_delivery_items_quantity_positive"),
+        CheckConstraint("subtotal_amount >= 0", name="ck_order_delivery_items_subtotal_nonnegative"),
+        UniqueConstraint("delivery_id", "order_item_id", name="uq_order_delivery_item_once"),
     )
 
-    collection_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("order_collections.id", ondelete="CASCADE"), nullable=False, index=True)
+    delivery_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("order_deliveries.id", ondelete="CASCADE"), nullable=False, index=True)
     order_item_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("order_items.id", ondelete="RESTRICT"), nullable=False, index=True)
     dress_type: Mapped[str] = mapped_column(String(120), nullable=False)
-    sub_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    sub_name: Mapped[str] = mapped_column(String(255), nullable=False)
     quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    subtotal_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
 
-    collection: Mapped["OrderCollection"] = relationship(back_populates="items")
-    order_item: Mapped["OrderItem"] = relationship(back_populates="collection_items")
+    delivery: Mapped["OrderDelivery"] = relationship(back_populates="items")
+    order_item: Mapped["OrderItem"] = relationship(back_populates="delivery_items")
+
+
+class OrderDeliveryPaymentAllocation(UUIDPrimaryKeyMixin, TimestampMixin, BranchScopedMixin, Base):
+    __tablename__ = "order_delivery_payment_allocations"
+    __table_args__ = (
+        CheckConstraint("amount > 0", name="ck_order_delivery_payment_allocations_amount_positive"),
+        UniqueConstraint("delivery_id", "payment_id", name="uq_order_delivery_payment_once"),
+    )
+
+    delivery_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("order_deliveries.id", ondelete="CASCADE"), nullable=False, index=True)
+    payment_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("payments.id", ondelete="RESTRICT"), nullable=False, index=True)
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+
+    delivery: Mapped["OrderDelivery"] = relationship(back_populates="payment_allocations")
+    payment: Mapped["Payment"] = relationship()
 
 
 class InventoryItem(UUIDPrimaryKeyMixin, TimestampMixin, BranchScopedMixin, LegacyIdMixin, Base):

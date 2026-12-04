@@ -10,8 +10,8 @@ import {
   InventoryItem,
   MaterialSale,
   Measurement,
-  OrderCollection,
   Order,
+  OrderDelivery,
   OrderAction,
   OrderItem,
   Payment,
@@ -127,7 +127,6 @@ type ApiPayment = {
   id: string;
   legacy_id?: string | null;
   branch_id: string;
-  collection_id?: string | null;
   collector_user_id?: string | null;
   amount: number;
   payment_date: string;
@@ -160,6 +159,25 @@ type ApiOrder = {
   measurements_included?: boolean;
   items: ApiOrderItem[];
   payments: ApiPayment[];
+};
+
+type ApiOrderDelivery = {
+  id: string;
+  order_id: string;
+  initiating_payment_id: string;
+  sub_name: string;
+  received_by: string;
+  delivered_at: string;
+  balance_responsible_sub_name?: string | null;
+  guarantor_name?: string | null;
+  guarantor_phone?: string | null;
+  note?: string | null;
+  recorded_by_username?: string | null;
+  items: Array<{ order_item_id: string; dress_type: string; sub_name: string; quantity: number; subtotal_amount: number }>;
+  payment_allocations: Array<{ payment_id: string; amount: number; payment_date: string; method?: Payment['method'] | null; payer_name?: string | null }>;
+  subtotal_amount: number;
+  paid_amount: number;
+  balance_due: number;
 };
 
 type ApiProductionNotification = {
@@ -645,7 +663,6 @@ function toPayment(payment: ApiPayment): Payment {
     id: payment.legacy_id || payment.id,
     serverId: payment.id,
     branchId: payment.branch_id,
-    collectionId: payment.collection_id ?? undefined,
     collectorId: payment.collector_user_id ?? undefined,
     amount: Number(payment.amount),
     date: payment.payment_date,
@@ -1406,6 +1423,91 @@ export async function fetchCloudOrder(token: string, orderServerId: string): Pro
   return toOrder(response);
 }
 
+function toOrderDelivery(delivery: ApiOrderDelivery): OrderDelivery {
+  return {
+    id: delivery.id,
+    orderId: delivery.order_id,
+    initiatingPaymentId: delivery.initiating_payment_id,
+    subName: delivery.sub_name,
+    receivedBy: delivery.received_by,
+    deliveredAt: delivery.delivered_at,
+    balanceResponsibleSubName: delivery.balance_responsible_sub_name ?? undefined,
+    guarantorName: delivery.guarantor_name ?? undefined,
+    guarantorPhone: delivery.guarantor_phone ?? undefined,
+    note: delivery.note ?? undefined,
+    recordedByUsername: delivery.recorded_by_username ?? undefined,
+    items: delivery.items.map((item) => ({
+      orderItemId: item.order_item_id,
+      dressType: item.dress_type,
+      subName: item.sub_name,
+      quantity: Number(item.quantity),
+      subtotalAmount: Number(item.subtotal_amount),
+    })),
+    paymentAllocations: delivery.payment_allocations.map((allocation) => ({
+      paymentId: allocation.payment_id,
+      amount: Number(allocation.amount),
+      paymentDate: allocation.payment_date,
+      method: allocation.method ?? undefined,
+      payerName: allocation.payer_name ?? undefined,
+    })),
+    subtotalAmount: Number(delivery.subtotal_amount),
+    paidAmount: Number(delivery.paid_amount),
+    balanceDue: Number(delivery.balance_due),
+  };
+}
+
+export async function fetchOrderDeliveries(token: string, orderServerId: string): Promise<OrderDelivery[]> {
+  const response = await apiRequest<ApiOrderDelivery[]>(`/orders/${orderServerId}/deliveries`, { headers: jsonHeaders(token) });
+  return response.map(toOrderDelivery);
+}
+
+export async function createOrderDelivery(
+  token: string,
+  orderServerId: string,
+  payload: {
+    initiatingPaymentId: string;
+    subName: string;
+    receivedBy: string;
+    items: Array<{ orderItemId: string; quantity: number }>;
+    paymentAllocations: Array<{ paymentId: string; amount: number }>;
+    balanceResponsibleSubName?: string;
+    guarantorName?: string;
+    guarantorPhone?: string;
+    note?: string;
+  },
+): Promise<OrderDelivery> {
+  const response = await apiRequest<ApiOrderDelivery>(`/orders/${orderServerId}/deliveries`, {
+    method: 'POST',
+    headers: jsonHeaders(token),
+    body: JSON.stringify({
+      initiating_payment_id: payload.initiatingPaymentId,
+      sub_name: payload.subName,
+      received_by: payload.receivedBy,
+      items: payload.items.map((item) => ({ order_item_id: item.orderItemId, quantity: item.quantity })),
+      payment_allocations: payload.paymentAllocations.map((allocation) => ({ payment_id: allocation.paymentId, amount: allocation.amount })),
+      balance_responsible_sub_name: payload.balanceResponsibleSubName,
+      guarantor_name: payload.guarantorName,
+      guarantor_phone: payload.guarantorPhone,
+      note: payload.note,
+    }),
+  });
+  return toOrderDelivery(response);
+}
+
+export async function applyPaymentToOrderDelivery(
+  token: string,
+  orderServerId: string,
+  deliveryId: string,
+  payload: { paymentId: string; amount: number },
+): Promise<OrderDelivery> {
+  const response = await apiRequest<ApiOrderDelivery>(`/orders/${orderServerId}/deliveries/${deliveryId}/payments`, {
+    method: 'POST',
+    headers: jsonHeaders(token),
+    body: JSON.stringify({ payment_id: payload.paymentId, amount: payload.amount }),
+  });
+  return toOrderDelivery(response);
+}
+
 /**
  * Server-side order search used by the Orders page.
  * Applies search, status, and date filters at the database level.
@@ -1465,7 +1567,6 @@ export async function addCloudPayment(
     legacy_id?: string | null;
     order_id: string;
     branch_id?: string | null;
-    collection_id?: string | null;
     collector_user_id?: string | null;
     amount: string | number;
     payment_date: string;
@@ -1490,7 +1591,6 @@ export async function addCloudPayment(
     id: response.legacy_id || response.id,
     serverId: response.id,
     branchId: response.branch_id ?? undefined,
-    collectionId: response.collection_id ?? undefined,
     collectorId: response.collector_user_id ?? undefined,
     amount: Number(response.amount),
     date: response.payment_date,
@@ -1498,73 +1598,6 @@ export async function addCloudPayment(
     subName: response.sub_name ?? '',
     note: response.note ?? '',
   };
-}
-
-type ApiOrderCollection = {
-  id: string;
-  order_id: string;
-  collected_at: string;
-  received_by: string;
-  note?: string | null;
-  recorded_by_user_id?: string | null;
-  recorded_by_username?: string | null;
-  items: Array<{
-    order_item_id: string;
-    dress_type: string;
-    sub_name?: string | null;
-    quantity: number;
-  }>;
-  payments: ApiPayment[];
-};
-
-function toOrderCollection(collection: ApiOrderCollection): OrderCollection {
-  return {
-    id: collection.id,
-    orderId: collection.order_id,
-    collectedAt: collection.collected_at,
-    receivedBy: collection.received_by,
-    note: collection.note ?? undefined,
-    recordedByUserId: collection.recorded_by_user_id ?? undefined,
-    recordedByUsername: collection.recorded_by_username ?? undefined,
-    items: collection.items.map((item) => ({
-      orderItemId: item.order_item_id,
-      dressType: item.dress_type,
-      subName: item.sub_name ?? undefined,
-      quantity: item.quantity,
-    })),
-    payments: collection.payments.map(toPayment),
-  };
-}
-
-export async function fetchOrderCollections(token: string, orderServerId: string): Promise<OrderCollection[]> {
-  const response = await apiRequest<ApiOrderCollection[]>(`/orders/${encodeURIComponent(orderServerId)}/collections`, {
-    headers: jsonHeaders(token),
-  });
-  return response.map(toOrderCollection);
-}
-
-export async function createOrderCollection(
-  token: string,
-  orderServerId: string,
-  payload: {
-    received_by: string;
-    note?: string;
-    items: Array<{ order_item_id: string; quantity: number }>;
-    payments?: Array<{
-      amount: number;
-      payment_date: string;
-      method?: Payment['method'];
-      payer_name: string;
-      note?: string;
-    }>;
-  },
-): Promise<OrderCollection> {
-  const response = await apiRequest<ApiOrderCollection>(`/orders/${encodeURIComponent(orderServerId)}/collections`, {
-    method: 'POST',
-    headers: jsonHeaders(token),
-    body: JSON.stringify(payload),
-  });
-  return toOrderCollection(response);
 }
 
 export async function fetchProductionNotifications(

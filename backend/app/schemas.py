@@ -238,7 +238,6 @@ class PaymentInput(BaseModel):
     amount: Decimal = Field(ge=0)
     payment_date: date
     method: PaymentMethod | None = None
-    collection_id: uuid.UUID | None = None
     sub_name: str | None = Field(default=None, max_length=255)
     note: str | None = None
 
@@ -246,7 +245,6 @@ class PaymentInput(BaseModel):
 class PaymentRead(ORMModel):
     id: uuid.UUID
     legacy_id: str | None
-    collection_id: uuid.UUID | None = None
     amount: Decimal
     payment_date: date
     method: PaymentMethod | None
@@ -256,55 +254,67 @@ class PaymentRead(ORMModel):
     branch_id: uuid.UUID
 
 
-class OrderCollectionItemInput(BaseModel):
+class OrderDeliveryItemInput(BaseModel):
     order_item_id: uuid.UUID
     quantity: int = Field(ge=1)
 
 
-class OrderCollectionPaymentInput(BaseModel):
+class OrderDeliveryPaymentAllocationInput(BaseModel):
+    payment_id: uuid.UUID
     amount: Decimal = Field(gt=0)
-    payment_date: date
-    method: PaymentMethod | None = None
-    payer_name: str = Field(min_length=1, max_length=255)
-    note: str | None = None
-
-    @field_validator("payer_name")
-    @classmethod
-    def normalize_payer_name(cls, value: str) -> str:
-        normalized = value.strip()
-        if not normalized:
-            raise ValueError("Payer name is required when recording a collection payment")
-        return normalized
 
 
-class OrderCollectionCreate(BaseModel):
+class OrderDeliveryCreate(BaseModel):
+    initiating_payment_id: uuid.UUID
+    sub_name: str = Field(min_length=1, max_length=255)
     received_by: str = Field(min_length=1, max_length=255)
+    items: list[OrderDeliveryItemInput] = Field(min_length=1)
+    payment_allocations: list[OrderDeliveryPaymentAllocationInput] = Field(default_factory=list)
+    balance_responsible_sub_name: str | None = Field(default=None, max_length=255)
+    guarantor_name: str | None = Field(default=None, max_length=255)
+    guarantor_phone: str | None = Field(default=None, max_length=64)
     note: str | None = None
-    items: list[OrderCollectionItemInput] = Field(min_length=1)
-    payments: list[OrderCollectionPaymentInput] = Field(default_factory=list)
 
 
-class OrderCollectionPaymentRead(PaymentRead):
-    pass
+class OrderDeliveryPaymentAllocationRead(BaseModel):
+    payment_id: uuid.UUID
+    amount: Decimal
+    payment_date: date
+    method: PaymentMethod | None
+    payer_name: str | None
 
 
-class OrderCollectionItemRead(BaseModel):
+class OrderDeliveryItemRead(BaseModel):
     order_item_id: uuid.UUID
     dress_type: str
-    sub_name: str | None
+    sub_name: str
     quantity: int
+    subtotal_amount: Decimal
 
 
-class OrderCollectionRead(BaseModel):
+class OrderDeliveryRead(BaseModel):
     id: uuid.UUID
     order_id: uuid.UUID
-    collected_at: datetime
+    initiating_payment_id: uuid.UUID
+    sub_name: str
     received_by: str
+    delivered_at: datetime
+    balance_responsible_sub_name: str | None
+    guarantor_name: str | None
+    guarantor_phone: str | None
     note: str | None
     recorded_by_user_id: uuid.UUID | None
     recorded_by_username: str | None = None
-    items: list[OrderCollectionItemRead]
-    payments: list[OrderCollectionPaymentRead]
+    items: list[OrderDeliveryItemRead]
+    payment_allocations: list[OrderDeliveryPaymentAllocationRead]
+    subtotal_amount: Decimal
+    paid_amount: Decimal
+    balance_due: Decimal
+
+
+class OrderDeliveryPaymentAllocationCreate(BaseModel):
+    payment_id: uuid.UUID
+    amount: Decimal = Field(gt=0)
 
 
 class InventoryItemBase(BaseModel):

@@ -1,10 +1,9 @@
 
 import React, { useEffect, useState, useContext, useMemo, useRef, useCallback } from 'react';
 import { AppContext } from '../context/AppContext';
-import { Order, Page, OrderItem, Measurement, OrderCollection } from '../types';
-import { PlusCircle, Search, Eye, Edit, Trash2, Scissors, X, Printer, CheckSquare, Download, Loader2, StickyNote, Filter, Phone, Package, PackageCheck, PhoneCall, Copy, Check, BellRing, MessageSquare, Send, Tag } from 'lucide-react';
+import { Order, Page, OrderItem, Measurement } from '../types';
+import { PlusCircle, Search, Eye, Edit, Trash2, Scissors, X, Printer, CheckSquare, Download, Loader2, StickyNote, Filter, Phone, Package, PhoneCall, Copy, Check, BellRing, MessageSquare, Send, Tag } from 'lucide-react';
 import DressQuantityTracker from './DressQuantityTracker';
-import OrderCollectionsModal from './OrderCollectionsModal';
 import { fetchCloudOrder, fetchProductionNotifications, fetchCloudOrderSearch, sendCloudOrderSms, sendCloudPackedOrdersSms } from '../utils/cloudApi';
 import AdminFilterBar from './AdminFilterBar';
 import { downloadDataUri } from '../utils/downloads';
@@ -1075,7 +1074,6 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
   const [viewingMeasurementsOrder, setViewingMeasurementsOrder] = useState<Order | null>(null);
   const [completedModalOpen, setCompletedModalOpen] = useState(false);
   const [trackingOrder, setTrackingOrder] = useState<Order | null>(null);
-  const [collectionOrder, setCollectionOrder] = useState<Order | null>(null);
   const [branchNotifications, setBranchNotifications] = useState<Array<{ branchId: string; branchName: string; latestOrderNumber: string; count: number }>>([]);
   const [isGeneratingEmergencyPdf, setIsGeneratingEmergencyPdf] = useState(false);
 
@@ -1451,14 +1449,6 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
   const canDeleteOrder = canUseOrderAction('delete');
   const canFilterProductionStatuses = isAllBranchesScope || currentBranch?.isProductionHub || canTrackCompletion;
 
-  const handleCollectionSaved = (collection: OrderCollection) => {
-    if (collection.payments.length === 0) return;
-    setOrders((currentOrders) => currentOrders.map((currentOrder) => (
-      currentOrder.id === collectionOrder?.id
-        ? { ...currentOrder, payments: [...(currentOrder.payments || []), ...collection.payments] }
-        : currentOrder
-    )));
-  };
   const statusOptions = [
     { label: 'All Status', value: 'All' },
     { label: 'Pending', value: 'Pending' },
@@ -1717,7 +1707,6 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
             <div className="mt-4 flex flex-wrap gap-2">
               {canOpenCutSheet && <button onClick={() => void openCutSheet(order)} className="rounded-lg bg-indigo-50 p-2 text-indigo-600" title="Cut Sheet"><Scissors size={18} /></button>}
               {canTrackCompletion && <button onClick={() => setTrackingOrder(order)} className="rounded-lg bg-orange-50 p-2 text-orange-600" title="Track Dress Completion"><Package size={18} /></button>}
-              {canEditOrder && <button onClick={() => setCollectionOrder(order)} disabled={!order.serverId} className="rounded-lg bg-emerald-50 p-2 text-emerald-700 disabled:opacity-40" title="Record dress collection"><PackageCheck size={18} /></button>}
               {canOpenInvoice && <button onClick={() => navigate('Invoice', order.id)} className="rounded-lg bg-slate-100 p-2 text-slate-600" title="Invoice"><Eye size={18} /></button>}
               {canEditOrder && <button onClick={() => navigate('Edit Order', order.id)} className="rounded-lg bg-blue-50 p-2 text-blue-600" title="Edit"><Edit size={18} /></button>}
               {canDeleteOrder && <button onClick={() => handleDelete(order.id)} className="rounded-lg bg-red-50 p-2 text-red-600" title="Delete"><Trash2 size={18} /></button>}
@@ -1828,7 +1817,6 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
                   <td className="px-6 py-4 flex justify-center space-x-1">
                     {canOpenCutSheet && <button onClick={() => void openCutSheet(order)} className="p-1.5 text-indigo-600 bg-indigo-50 hover:bg-indigo-100 rounded-md" title="Cut Sheet"><Scissors size={18} /></button>}
                     {canTrackCompletion && <button onClick={() => setTrackingOrder(order)} className="p-1.5 text-orange-600 bg-orange-50 hover:bg-orange-100 rounded-md" title="Track Dress Completion"><Package size={18} /></button>}
-                    {canEditOrder && <button onClick={() => setCollectionOrder(order)} disabled={!order.serverId} className="p-1.5 text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded-md disabled:opacity-40" title="Record dress collection"><PackageCheck size={18} /></button>}
                     {canOpenInvoice && <button onClick={() => navigate('Invoice', order.id)} className="p-1.5 text-gray-600 hover:bg-gray-100 rounded-md" title="Invoice"><Eye size={18} /></button>}
                     {canEditOrder && <button onClick={() => navigate('Edit Order', order.id)} className="p-1.5 text-blue-600 bg-blue-50 hover:bg-blue-100 rounded-md" title="Edit"><Edit size={18} /></button>}
                     {canDeleteOrder && <button onClick={() => handleDelete(order.id)} className="p-1.5 text-red-600 bg-red-50 hover:bg-red-100 rounded-md" title="Delete"><Trash2 size={18} /></button>}
@@ -1863,14 +1851,6 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
           onToggleCut={handleToggleCut}
           onMarkAllCut={handleMarkAllCut}
           onUpdateStatus={handleUpdateStatus}
-        />
-      )}
-      {collectionOrder && accessToken && collectionOrder.serverId && (
-        <OrderCollectionsModal
-          order={collectionOrder}
-          token={accessToken}
-          onClose={() => setCollectionOrder(null)}
-          onSaved={handleCollectionSaved}
         />
       )}
       {completedModalOpen && <CompletedModal onClose={() => setCompletedModalOpen(false)} fromDate={fromDate} toDate={toDate} navigate={navigate} />}

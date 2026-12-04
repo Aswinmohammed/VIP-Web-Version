@@ -1,11 +1,12 @@
 
 import React, { useState, useContext, useEffect, useMemo, useRef } from 'react';
 import { AppContext } from '../context/AppContext';
-import { Order, OrderItem, Measurement, Page, DEFAULT_MEASUREMENTS, DressType, Payment, Customer } from '../types';
-import { PlusCircle, Trash2, Save, XCircle, Ruler, Calculator, FileText, Search, ChevronRight, ChevronDown, UserPlus, History, Clock, Scan, Scissors, Phone } from 'lucide-react';
+import { Order, OrderItem, Measurement, Page, DEFAULT_MEASUREMENTS, DressType, Payment, Customer, OrderDelivery } from '../types';
+import { PlusCircle, Trash2, Save, XCircle, Ruler, Calculator, FileText, Search, ChevronRight, ChevronDown, UserPlus, History, Clock, Scan, Scissors, Phone, Check } from 'lucide-react';
 import CustomerForm from './CustomerForm';
 import { calculateOrderTotals } from '../utils/orderUtils';
-import { fetchCloudOrder } from '../utils/cloudApi';
+import { fetchCloudOrder, fetchOrderDeliveries } from '../utils/cloudApi';
+import OrderDeliveryModal from './OrderDeliveryModal';
 
 interface OrderFormProps {
   orderId?: string | null;
@@ -104,6 +105,10 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
   };
 
   const [order, setOrder] = useState<Order>(initialOrderState);
+  const [deliveries, setDeliveries] = useState<OrderDelivery[]>([]);
+  const [deliveryHistoryLoading, setDeliveryHistoryLoading] = useState(false);
+  const [deliveryPayment, setDeliveryPayment] = useState<Payment | null>(null);
+  const [deliveryLoadError, setDeliveryLoadError] = useState('');
   // Removed showEmergencyDropdown and emergencyType/reason
   const [customerSearch, setCustomerSearch] = useState('');
   const [showCustomerDropdown, setShowCustomerDropdown] = useState(false);
@@ -123,6 +128,24 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
   const [discountInput, setDiscountInput] = useState('0');
 
   const [historicalMeasurements, setHistoricalMeasurements] = useState<Record<string, { measurements: Measurement[], note?: string }>>({});
+
+  useEffect(() => {
+    if (!persistedOrder?.serverId || !accessToken) {
+      setDeliveries([]);
+      setDeliveryHistoryLoading(false);
+      setDeliveryLoadError('');
+      return;
+    }
+    let cancelled = false;
+    setDeliveries([]);
+    setDeliveryLoadError('');
+    setDeliveryHistoryLoading(true);
+    fetchOrderDeliveries(accessToken, persistedOrder.serverId)
+      .then((loaded) => { if (!cancelled) { setDeliveries(loaded); setDeliveryLoadError(''); } })
+      .catch((error) => { if (!cancelled) setDeliveryLoadError(error instanceof Error ? error.message : 'Delivery history could not be loaded.'); })
+      .finally(() => { if (!cancelled) setDeliveryHistoryLoading(false); });
+    return () => { cancelled = true; };
+  }, [persistedOrder?.serverId, accessToken]);
 
   const [measurementInput, setMeasurementInput] = useState<MeasurementInputState>({
     itemIndex: -1,
@@ -667,6 +690,11 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
   };
 
   const handleRemovePayment = (paymentId: string) => {
+    const payment = (order.payments || []).find((current) => current.id === paymentId);
+    const protectedPaymentId = payment?.serverId || payment?.id;
+    if (protectedPaymentId && deliveries.some((delivery) => delivery.initiatingPaymentId === protectedPaymentId || delivery.paymentAllocations.some((allocation) => allocation.paymentId === protectedPaymentId))) {
+      return;
+    }
     const updatedPayments = (order.payments || []).filter(p => p.id !== paymentId);
     const totalPaid = updatedPayments.reduce((sum, p) => sum + p.amount, 0);
     markDirty();
@@ -817,6 +845,29 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
   const orderSubNames = useMemo(() => Array.from(new Set(
     order.items.map((item) => item.subName?.trim()).filter((name): name is string => Boolean(name))
   )), [order.items]);
+
+  const deliveredQuantitiesByItem = useMemo(() => {
+    const quantities = new Map<string, number>();
+    deliveries.forEach((delivery) => delivery.items.forEach((item) => {
+      quantities.set(item.orderItemId, (quantities.get(item.orderItemId) || 0) + item.quantity);
+    }));
+    return quantities;
+  }, [deliveries]);
+  const deliveryPaymentIds = useMemo(() => {
+    const ids = new Set<string>();
+    deliveries.forEach((delivery) => {
+      ids.add(delivery.initiatingPaymentId);
+      delivery.paymentAllocations.forEach((allocation) => ids.add(allocation.paymentId));
+    });
+    return ids;
+  }, [deliveries]);
+  const memberDeliverySummaries = useMemo(() => orderSubNames.map((name) => {
+    const memberItems = order.items.filter((item) => item.subName?.trim().toLowerCase() === name.toLowerCase());
+    const memberDeliveries = deliveries.filter((delivery) => delivery.subName.toLowerCase() === name.toLowerCase());
+    const orderedQuantity = memberItems.reduce((sum, item) => sum + item.quantity, 0);
+    const deliveredQuantity = memberItems.reduce((sum, item) => sum + (deliveredQuantitiesByItem.get(item.serverId || item.id) || 0), 0);
+    return { name, memberDeliveries, orderedQuantity, deliveredQuantity };
+  }), [order.items, orderSubNames, deliveries, deliveredQuantitiesByItem]);
 
   const availableStatusOptions = useMemo(() => {
     const options: Array<{ value: Order['status']; label: string; disabled?: boolean }> = [
@@ -1365,27 +1416,50 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
                       <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Date</th>
                       <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Method</th>
                       <th className="px-3 py-2 text-right text-xs font-medium text-gray-500 uppercase tracking-wider">Amount</th>
-                      <th className="px-3 py-2"></th>
+                      <th className="px-3 py-2 text-right text-xs font-medium text-gray-500 uppercase tracking-wider">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100">
                     {order.payments && order.payments.length > 0 ? (
                       order.payments.map((p) => (
                         <tr key={p.id} className="hover:bg-gray-50 transition-colors">
-                          <td className="px-3 py-2 text-sm text-gray-700">{p.date}</td>
+                          <td className="px-3 py-2 text-sm text-gray-700 whitespace-nowrap">{p.date}</td>
                           <td className="px-3 py-2 text-sm font-medium">
-                            <span className={`px-2 py-0.5 rounded-full text-[10px] uppercase ${p.method === 'Bank Transfer' ? 'bg-purple-100 text-purple-700' :
-                              p.method === 'Card' ? 'bg-orange-100 text-orange-700' :
-                                'bg-green-100 text-green-700'
-                              }`}>
-                              {p.method || 'Cash'}{p.subName ? ` (${p.subName})` : ''}
-                            </span>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className={`px-2 py-0.5 rounded-full text-[10px] uppercase ${p.method === 'Bank Transfer' ? 'bg-purple-100 text-purple-700' :
+                                p.method === 'Card' ? 'bg-orange-100 text-orange-700' :
+                                  'bg-green-100 text-green-700'
+                                }`}>
+                                {p.method || 'Cash'}{p.subName ? ` (${p.subName})` : ''}
+                              </span>
+                              {(p.serverId || p.id) && deliveries
+                                .filter((delivery) => delivery.initiatingPaymentId === (p.serverId || p.id) || delivery.paymentAllocations.some((allocation) => allocation.paymentId === (p.serverId || p.id)))
+                                .map((delivery) => <span key={delivery.id} className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold uppercase text-emerald-800">
+                                  <Check size={11} />{delivery.initiatingPaymentId === (p.serverId || p.id) ? `Delivered · ${delivery.subName}` : `Applied · ${delivery.subName}`}
+                                </span>)}
+                            </div>
                           </td>
                           <td className="px-3 py-2 text-sm text-gray-700 text-right font-bold">Rs. {p.amount.toFixed(2)}</td>
-                          <td className="px-3 py-2 text-right">
-                            <button type="button" onClick={() => handleRemovePayment(p.id)} className="text-red-400 hover:text-red-600 transition-colors">
+                          <td className="px-3 py-2 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center justify-end gap-2">
+                              {orderSubNames.length > 0 && persistedOrder?.serverId && accessToken && <button
+                                type="button"
+                                onClick={() => setDeliveryPayment(p)}
+                                disabled={!p.serverId || isDirtyRef.current || deliveryHistoryLoading || Boolean(deliveryLoadError)}
+                                title={isDirtyRef.current ? 'Save order changes before recording a handover' : deliveryHistoryLoading ? 'Loading member delivery history' : deliveryLoadError ? 'Delivery history must load before recording a handover' : 'Record delivered dresses or apply this payment to a member balance'}
+                                aria-label={`Record delivery or apply payment for ${p.subName || p.date}`}
+                                className="rounded p-1 text-emerald-600 transition-colors hover:bg-emerald-50 hover:text-emerald-800 disabled:cursor-not-allowed disabled:opacity-40"
+                              ><Check size={17} /></button>}
+                              <button
+                                type="button"
+                                onClick={() => handleRemovePayment(p.id)}
+                                disabled={deliveryPaymentIds.has(p.serverId || p.id)}
+                                title={deliveryPaymentIds.has(p.serverId || p.id) ? 'Payment is linked to a member delivery and is locked' : 'Remove payment'}
+                                className="text-red-400 transition-colors hover:text-red-600 disabled:cursor-not-allowed disabled:opacity-35"
+                              >
                               <Trash2 size={16} />
-                            </button>
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       ))
@@ -1397,6 +1471,32 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
                   </tbody>
                 </table>
               </div>
+
+              {deliveryHistoryLoading && <p className="mb-3 text-xs text-slate-500">Loading member delivery history…</p>}
+              {deliveryLoadError && <div role="alert" className="mb-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">Member delivery history could not be loaded: {deliveryLoadError}</div>}
+              {memberDeliverySummaries.length > 0 && <section className="mb-5 rounded-xl border border-slate-200 bg-slate-50 p-4">
+                <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
+                  <div><h4 className="text-sm font-bold text-slate-800">Member delivery & balance</h4><p className="text-xs text-slate-500">Dresses handed over and payments applied to each member.</p></div>
+                </div>
+                <div className="space-y-3">
+                  {memberDeliverySummaries.map(({ name, memberDeliveries, orderedQuantity, deliveredQuantity }) => <div key={name} className="rounded-lg border border-slate-200 bg-white p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div><span className="font-semibold text-slate-900">{name}</span><span className="ml-2 text-xs text-slate-500">{deliveredQuantity} of {orderedQuantity} dress(es) delivered</span></div>
+                      <span className={`rounded-full px-2 py-1 text-[10px] font-bold uppercase ${deliveredQuantity >= orderedQuantity && orderedQuantity > 0 ? 'bg-emerald-100 text-emerald-800' : deliveredQuantity > 0 ? 'bg-blue-100 text-blue-800' : 'bg-slate-100 text-slate-600'}`}>
+                        {deliveredQuantity >= orderedQuantity && orderedQuantity > 0 ? 'All delivered' : deliveredQuantity > 0 ? 'Part delivered' : 'Not delivered'}
+                      </span>
+                    </div>
+                    {memberDeliveries.length > 0 ? <div className="mt-3 space-y-2 border-t border-slate-100 pt-2">
+                      {memberDeliveries.map((delivery) => <div key={delivery.id} className="rounded-md bg-slate-50 px-3 py-2 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2"><strong className="text-emerald-800">Delivered {new Date(delivery.deliveredAt).toLocaleString()}</strong><span>Received by: <strong>{delivery.receivedBy}</strong></span></div>
+                        <p className="mt-1 text-slate-700">{delivery.items.map((item) => `${item.quantity} × ${item.dressType}`).join(' · ')} · Subtotal {`Rs. ${delivery.subtotalAmount.toFixed(2)}`}</p>
+                        {delivery.paymentAllocations.map((allocation) => <p key={`${delivery.id}-${allocation.paymentId}`} className="mt-1 text-slate-600">Paid {new Date(`${allocation.paymentDate}T00:00:00`).toLocaleDateString()} · {allocation.method || 'Payment'}{allocation.payerName ? ` by ${allocation.payerName}` : ''}: Rs. {allocation.amount.toFixed(2)}</p>)}
+                        <div className="mt-1 flex flex-wrap items-center justify-between gap-2 border-t border-dashed border-slate-200 pt-1"><span>Responsible for balance: <strong>{delivery.balanceResponsibleSubName || '—'}</strong>{delivery.guarantorName ? ` · Guarantor: ${delivery.guarantorName}${delivery.guarantorPhone ? ` (${delivery.guarantorPhone})` : ''}` : ''}</span><strong className={delivery.balanceDue > 0 ? 'text-amber-800' : 'text-emerald-700'}>{delivery.balanceDue > 0 ? `Balance due Rs. ${delivery.balanceDue.toFixed(2)}` : 'Paid in full'}</strong></div>
+                      </div>)}
+                    </div> : <p className="mt-2 text-xs text-slate-500">No dresses have been handed over to this member yet.</p>}
+                  </div>)}
+                </div>
+              </section>}
 
               {/* Enhanced Payment Entry Bar */}
               <div className="bg-[#f0f7ff] p-4 rounded-xl border border-blue-100 shadow-sm space-y-4">
@@ -1562,6 +1662,14 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
           onCancel={() => setIsCustomerModalOpen(false)}
         />
       )}
+      {deliveryPayment && accessToken && persistedOrder?.serverId && <OrderDeliveryModal
+        order={order}
+        payment={deliveryPayment}
+        deliveries={deliveries}
+        accessToken={accessToken}
+        onClose={() => setDeliveryPayment(null)}
+        onUpdated={(delivery) => setDeliveries((current) => [delivery, ...current.filter((entry) => entry.id !== delivery.id)])}
+      />}
     </div>
   );
 };

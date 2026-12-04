@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import timedelta, timezone
 from decimal import Decimal
 from io import BytesIO
 
@@ -8,14 +9,14 @@ from reportlab.lib.utils import simpleSplit
 from reportlab.pdfgen import canvas
 
 from backend.app.core.config import get_settings
-from backend.app.models import Customer, Order, OrderCollection
+from backend.app.models import Customer, Order, OrderDelivery
 from backend.app.services.sms import calculate_order_balance, calculate_order_total, calculate_paid_total
 
 
 settings = get_settings()
 
 
-def render_invoice_pdf(order: Order, customer: Customer, collections: list[OrderCollection] | None = None) -> bytes:
+def render_invoice_pdf(order: Order, customer: Customer, deliveries: list[OrderDelivery] | None = None) -> bytes:
     buffer = BytesIO()
     pdf = canvas.Canvas(buffer, pagesize=A4)
     width, height = A4
@@ -138,27 +139,49 @@ def render_invoice_pdf(order: Order, customer: Customer, collections: list[Order
             pdf.drawRightString(width - margin, y + 12, f"{Decimal(payment.amount):.2f}")
             y -= 2
 
-    if collections:
-        y -= 4
-        pdf.setFont("Helvetica-Bold", 10)
-        pdf.drawString(margin, y, "Dress Collection History")
+    if deliveries:
         y -= 14
-        for collection in collections:
-            collected_at = collection.collected_at.astimezone().strftime("%Y-%m-%d %H:%M") if collection.collected_at else "-"
-            y = draw_wrapped_text(f"{collected_at} | Received by: {collection.received_by}", margin, y, width - (margin * 2), "Helvetica-Bold", 9)
-            if collection.recorded_by_user:
-                y = draw_wrapped_text(f"Recorded by: {collection.recorded_by_user.username}", margin + 8, y, width - (margin * 2) - 8, "Helvetica", 9)
-            for collected_item in collection.items:
-                member = f"{collected_item.sub_name} | " if collected_item.sub_name else ""
-                y = draw_wrapped_text(f"{member}{collected_item.dress_type} x {collected_item.quantity}", margin + 8, y, width - (margin * 2) - 8, "Helvetica", 9)
-            for payment in collection.payments:
-                payment_method = payment.method.value if payment.method else "Payment"
-                detail = f"Paid {payment.payment_date.isoformat()} | {payment_method}"
-                if payment.sub_name:
-                    detail += f" by {payment.sub_name}"
-                y = draw_wrapped_text(detail, margin + 8, y, width - (margin * 2) - 90, "Helvetica", 9)
-                pdf.drawRightString(width - margin, y + 12, f"{Decimal(payment.amount):.2f}")
-            y -= 4
+        pdf.setFont("Helvetica-Bold", 10)
+        pdf.drawString(margin, y, "Member Delivery Details")
+        y -= 14
+        for delivery in deliveries:
+            delivery_time = delivery.delivered_at
+            if delivery_time.tzinfo:
+                delivery_time = delivery_time.astimezone(timezone(timedelta(hours=5, minutes=30)))
+            y = draw_wrapped_text(
+                f"Delivered: {delivery.sub_name} | Received by: {delivery.received_by} | {delivery_time.strftime('%Y-%m-%d %H:%M')}",
+                margin,
+                y,
+                width - margin * 2,
+                "Helvetica-Bold",
+                9,
+            )
+            for item in delivery.items:
+                y = draw_wrapped_text(f"{item.quantity} x {item.dress_type} ({item.sub_name})", margin + 8, y, width - margin * 2 - 85, "Helvetica", 9)
+                pdf.drawRightString(width - margin, y + 12, f"{Decimal(item.subtotal_amount):.2f}")
+            y = draw_wrapped_text(f"Delivered subtotal: {Decimal(sum((item.subtotal_amount for item in delivery.items), Decimal('0.00'))):.2f}", margin + 8, y, width - margin * 2, "Helvetica-Bold", 9)
+            for allocation in delivery.payment_allocations:
+                method_value = getattr(allocation.payment.method, "value", allocation.payment.method) if allocation.payment else None
+                payer_name = (allocation.payment.sub_name or "").strip() if allocation.payment else ""
+                payment_date = allocation.payment.payment_date.isoformat() if allocation.payment else "-"
+                payment_note = f"Paid {payment_date}"
+                if method_value:
+                    payment_note += f" | {method_value}"
+                if payer_name:
+                    payment_note += f" by {payer_name}"
+                y = draw_wrapped_text(payment_note, margin + 8, y, width - margin * 2 - 85, "Helvetica", 9)
+                pdf.drawRightString(width - margin, y + 12, f"{Decimal(allocation.amount):.2f}")
+            paid_for_delivery = sum((Decimal(allocation.amount) for allocation in delivery.payment_allocations), Decimal("0.00"))
+            delivery_total = sum((Decimal(item.subtotal_amount) for item in delivery.items), Decimal("0.00"))
+            balance_due = max(Decimal("0.00"), delivery_total - paid_for_delivery)
+            if balance_due > 0:
+                responsible = delivery.balance_responsible_sub_name or delivery.sub_name
+                guarantor_phone = f" ({delivery.guarantor_phone})" if delivery.guarantor_phone else ""
+                guarantor = f" | Guarantor: {delivery.guarantor_name}{guarantor_phone}" if delivery.guarantor_name else ""
+                y = draw_wrapped_text(f"Balance due: {balance_due:.2f} | Responsible: {responsible}{guarantor}", margin + 8, y, width - margin * 2, "Helvetica-Bold", 9)
+            else:
+                y = draw_wrapped_text("Paid in full", margin + 8, y, width - margin * 2, "Helvetica-Bold", 9)
+            y -= 8
 
     if y < margin + 36:
         pdf.showPage()

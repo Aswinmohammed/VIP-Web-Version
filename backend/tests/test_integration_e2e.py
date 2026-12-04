@@ -398,13 +398,9 @@ def test_e2e_order_inventory_collection_invoice_and_reports(integration_env):
     assert report["totals"]["order_count"] == 1
     assert Decimal(str(report["totals"]["paid_amount"])) == Decimal("3000")
 
-    # 8. Customer delete blocked while order exists -> 409; order with collection history cannot be deleted -> 409
+    # 8. Customer delete remains blocked while an order exists.
     s, _, _ = client.delete(f"/api/v1/customers/{customer['id']}", headers=akk_headers)
     assert s == 409
-
-    s, _, body = client.delete(f"/api/v1/orders/{order['id']}", headers=master_headers)
-    assert s == 409
-    assert "collection history" in json.loads(body)["detail"]
 
     # 9. Create a second uncollected order (deducts 2.5 * 1 = 2.5 -> 12.5 left), then delete it to verify stock restoration -> 15.0
     s, _, body = client.post(

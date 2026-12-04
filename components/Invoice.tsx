@@ -1,11 +1,11 @@
 import React, { useContext, useEffect, useRef, useState } from 'react';
 import { AppContext } from '../context/AppContext';
-import { OrderCollection, Page } from '../types';
+import { OrderDelivery, Page } from '../types';
 import { Printer, Download, ArrowLeft, Loader2 } from 'lucide-react';
 import { downloadDataUri } from '../utils/downloads';
 import { calculateOrderTotals, calculateItemTotal } from '../utils/orderUtils';
 import { loadHtml2Canvas, loadJsPDF } from '../utils/pdfLoaders';
-import { fetchOrderCollections } from '../utils/cloudApi';
+import { fetchOrderDeliveries } from '../utils/cloudApi';
 
 interface InvoiceProps {
     orderId: string;
@@ -15,37 +15,29 @@ interface InvoiceProps {
 const Invoice: React.FC<InvoiceProps> = ({ orderId, navigate }) => {
     const context = useContext(AppContext);
     const [isSaving, setIsSaving] = useState(false);
-    const [collections, setCollections] = useState<OrderCollection[]>([]);
-    const [isCollectionsLoading, setIsCollectionsLoading] = useState(true);
-    const [collectionsError, setCollectionsError] = useState('');
-    const [collectionLoadAttempt, setCollectionLoadAttempt] = useState(0);
+    const [deliveries, setDeliveries] = useState<OrderDelivery[]>([]);
+    const [deliveriesLoading, setDeliveriesLoading] = useState(false);
+    const [deliveryLoadError, setDeliveryLoadError] = useState('');
     const hasAutoPrintedRef = useRef(false);
 
     const order = context?.orders.find(o => o.id === orderId);
 
     useEffect(() => {
-        if (!context?.accessToken || !order?.serverId) {
-            setCollections([]);
-            setCollectionsError('');
-            setIsCollectionsLoading(false);
+        if (!context?.isCloudMode || !context.accessToken || !order?.serverId) {
+            setDeliveries([]);
+            setDeliveriesLoading(false);
             return;
         }
-        let active = true;
-        setIsCollectionsLoading(true);
-        setCollectionsError('');
-        void fetchOrderCollections(context.accessToken, order.serverId).then((history) => {
-            if (active) setCollections(history);
-        }).catch((error) => {
-            console.error('Unable to load order collection history:', error);
-            if (active) {
-                setCollections([]);
-                setCollectionsError('Collection history could not be loaded. Retry before printing so the invoice includes every handover and payment.');
-            }
-        }).finally(() => {
-            if (active) setIsCollectionsLoading(false);
-        });
-        return () => { active = false; };
-    }, [context?.accessToken, order?.serverId, collectionLoadAttempt]);
+        let cancelled = false;
+        setDeliveries([]);
+        setDeliveryLoadError('');
+        setDeliveriesLoading(true);
+        fetchOrderDeliveries(context.accessToken, order.serverId)
+            .then((loaded) => { if (!cancelled) { setDeliveries(loaded); setDeliveryLoadError(''); } })
+            .catch((error) => { if (!cancelled) setDeliveryLoadError(error instanceof Error ? error.message : 'Member delivery history could not be loaded.'); })
+            .finally(() => { if (!cancelled) setDeliveriesLoading(false); });
+        return () => { cancelled = true; };
+    }, [context?.isCloudMode, context?.accessToken, order?.serverId]);
 
     if (!context) return <div>Loading...</div>;
     const { customers, branches, inventory, isCloudMode, accessToken, getInvoiceUrl } = context;
@@ -75,16 +67,17 @@ const Invoice: React.FC<InvoiceProps> = ({ orderId, navigate }) => {
     const balance = totals.balance;
 
     const handlePrint = () => {
+        if (deliveriesLoading || deliveryLoadError) return;
         window.print();
     };
 
     useEffect(() => {
-        if (hasAutoPrintedRef.current) {
+        if (hasAutoPrintedRef.current || deliveriesLoading || deliveryLoadError) {
             return;
         }
 
         const pendingAutoPrintOrderId = sessionStorage.getItem('vip:autoPrintInvoiceOrderId');
-        if (pendingAutoPrintOrderId !== order.id || isCollectionsLoading || collectionsError) {
+        if (pendingAutoPrintOrderId !== order.id) {
             return;
         }
 
@@ -96,7 +89,7 @@ const Invoice: React.FC<InvoiceProps> = ({ orderId, navigate }) => {
         }, 0);
 
         return () => window.clearTimeout(printTimer);
-    }, [order.id, isCollectionsLoading, collectionsError]);
+    }, [order.id, deliveriesLoading, deliveryLoadError]);
 
     const handleDownloadPDF = async () => {
         const cloudInvoiceUrl = getInvoiceUrl(order.id);
@@ -167,25 +160,17 @@ const Invoice: React.FC<InvoiceProps> = ({ orderId, navigate }) => {
                 <div className="flex space-x-3">
                     <button
                         onClick={handleDownloadPDF}
-                        disabled={isSaving || isCollectionsLoading || Boolean(collectionsError)}
+                        disabled={isSaving || deliveriesLoading || Boolean(deliveryLoadError)}
                         className="flex items-center px-4 py-2 text-sm font-bold text-gray-700 bg-white border border-gray-300 rounded-lg shadow-sm disabled:opacity-50"
                     >
                         {isSaving ? <Loader2 size={16} className="animate-spin" /> : <Download size={16} />}
                     </button>
-                    <button onClick={handlePrint} disabled={isCollectionsLoading || Boolean(collectionsError)} className="flex items-center px-6 py-2 text-sm font-bold text-white bg-slate-900 rounded-lg shadow-md hover:bg-black disabled:opacity-50">
+                    <button onClick={handlePrint} disabled={deliveriesLoading || Boolean(deliveryLoadError)} className="flex items-center px-6 py-2 text-sm font-bold text-white bg-slate-900 rounded-lg shadow-md hover:bg-black disabled:opacity-50">
                         <Printer size={16} className="mr-2" /> PRINT
                     </button>
                 </div>
             </div>
-
-            {collectionsError && (
-                <div role="alert" className="mx-auto mb-4 flex max-w-[80mm] items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 print:hidden">
-                    <span>{collectionsError}</span>
-                    <button onClick={() => setCollectionLoadAttempt((attempt) => attempt + 1)} className="shrink-0 rounded-md border border-amber-400 px-3 py-1 font-bold hover:bg-amber-100">
-                        Retry
-                    </button>
-                </div>
-            )}
+            {deliveryLoadError && <div role="alert" className="print:hidden mx-auto mb-4 max-w-[80mm] rounded border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">Member delivery history could not be loaded, so printing is paused. {deliveryLoadError}</div>}
 
             <div id="thermal-receipt" className="receipt-container mx-auto shadow-sm">
                 <style>{`
@@ -395,28 +380,18 @@ const Invoice: React.FC<InvoiceProps> = ({ orderId, navigate }) => {
                         </div>
                     </div>
 
-                    {collections.length > 0 && (
-                        <div className="mt-2 border-t border-dashed border-gray-400 pt-2 text-xs">
-                            <div className="mb-1 text-center font-bold uppercase">Dress Collection History</div>
-                            {collections.map((collection) => (
-                                <div key={collection.id} className="mb-2 border-b border-dotted border-gray-300 pb-1">
-                                    <div className="font-bold">{new Date(collection.collectedAt).toLocaleString()}</div>
-                                    <div>Received by: {collection.receivedBy}</div>
-                                    {collection.items.map((collectedItem) => (
-                                        <div key={collectedItem.orderItemId}>
-                                            {collectedItem.subName ? `${collectedItem.subName} · ` : ''}{collectedItem.dressType} × {collectedItem.quantity}
-                                        </div>
-                                    ))}
-                                    {collection.payments.map((payment) => (
-                                        <div key={payment.id}>
-                                            Paid {payment.date} · {payment.method || 'Payment'}{payment.subName ? ` by ${payment.subName}` : ''}: Rs. {payment.amount.toFixed(2)}
-                                        </div>
-                                    ))}
-                                    {collection.note && <div>Note: {collection.note}</div>}
-                                </div>
-                            ))}
-                        </div>
-                    )}
+                    {deliveries.length > 0 && <div className="mt-3 space-y-2 border-t border-dashed border-gray-500 pt-2">
+                        <h3 className="bold text-center text-xs uppercase">Member Delivery Details</h3>
+                        {deliveries.map((delivery) => <div key={delivery.id} className="space-y-0.5 border-b border-dotted border-gray-400 pb-2 text-[10px]">
+                            <div className="flex justify-between gap-2 bold"><span>Delivered: {delivery.subName}</span><span>{new Date(delivery.deliveredAt).toLocaleDateString()}</span></div>
+                            <div>Received by: {delivery.receivedBy}</div>
+                            {delivery.items.map((item) => <div key={`${delivery.id}-${item.orderItemId}`} className="flex justify-between gap-2"><span>{item.quantity} × {item.dressType}</span><span>{item.subtotalAmount.toFixed(2)}</span></div>)}
+                            <div className="flex justify-between border-t border-dotted border-gray-300 pt-0.5"><span>Delivered subtotal</span><span>{delivery.subtotalAmount.toFixed(2)}</span></div>
+                            {delivery.paymentAllocations.map((allocation) => <div key={`${delivery.id}-${allocation.paymentId}`} className="flex justify-between gap-2"><span>Paid {allocation.paymentDate}{allocation.method ? ` · ${allocation.method}` : ''}{allocation.payerName ? ` · ${allocation.payerName}` : ''}</span><span>{allocation.amount.toFixed(2)}</span></div>)}
+                            {delivery.balanceDue > 0 && <div className="bold">Balance {delivery.balanceDue.toFixed(2)} · Responsible: {delivery.balanceResponsibleSubName || '—'}{delivery.guarantorName ? ` · Guarantor: ${delivery.guarantorName}${delivery.guarantorPhone ? ` (${delivery.guarantorPhone})` : ''}` : ''}</div>}
+                            {delivery.balanceDue <= 0 && <div className="bold">Paid in full</div>}
+                        </div>)}
+                    </div>}
 
                     <div className="flex justify-between bold border-t border-black pt-1 mt-2 text-md uppercase">
                         <span>Balance Due:</span>
