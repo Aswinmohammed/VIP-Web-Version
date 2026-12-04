@@ -863,7 +863,16 @@ def ensure_order_constraints_and_indexes() -> None:
         return
 
     statements = [
-        "ALTER TABLE orders ADD CONSTRAINT uq_orders_tenant_number UNIQUE (tenant_id, order_number)",
+        """
+        DO $$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint WHERE conname = 'uq_orders_tenant_number'
+            ) THEN
+                ALTER TABLE orders ADD CONSTRAINT uq_orders_tenant_number UNIQUE (tenant_id, order_number);
+            END IF;
+        END $$;
+        """,
         "CREATE INDEX IF NOT EXISTS idx_customers_tenant_branch_name ON customers (tenant_id, branch_id, name)",
         "CREATE INDEX IF NOT EXISTS idx_orders_tenant_branch_date ON orders (tenant_id, branch_id, order_date)",
         "CREATE INDEX IF NOT EXISTS idx_orders_tenant_status ON orders (tenant_id, status)",
