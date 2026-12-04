@@ -4,11 +4,10 @@ import { AppContext } from '../context/AppContext';
 import { BranchPieceRate, Employee, EmployeeAttendance, WorkLog, SalaryPayment, DRESS_TYPES } from '../types';
 import { PlusCircle, Search, User, Phone, DollarSign, Calendar, Clock, Printer, Trash2, ArrowLeft, Save, X, Scissors, List, Filter, CheckCircle2 } from 'lucide-react';
 import DressTypeDropdown from './DressTypeDropdown';
-import html2canvas from 'html2canvas';
-import jsPDF from 'jspdf';
 import { printTailorLabel } from '../utils/labelPrinter';
 import AdminFilterBar from './AdminFilterBar';
 import { downloadDataUri } from '../utils/downloads';
+import { loadJsPDF } from '../utils/pdfLoaders';
 import {
     checkInCloudEmployee,
     checkOutCloudEmployee,
@@ -140,6 +139,11 @@ const EmployeeManagement: React.FC = () => {
 
     const calculateTotalEarnings = (logs: WorkLog[] = []) => (logs || []).reduce((sum, log) => sum + (log.totalAmount || 0), 0);
     const calculateTotalPaid = (payments: SalaryPayment[] = []) => (payments || []).reduce((sum, pay) => sum + (pay.amount || 0), 0);
+    const sortSalaryPaymentsNewestFirst = (payments: SalaryPayment[] = []) => [...payments].sort((a, b) => {
+        const paymentDateOrder = (b.date || '').localeCompare(a.date || '');
+        if (paymentDateOrder !== 0) return paymentDateOrder;
+        return (Date.parse(b.timestamp || '') || 0) - (Date.parse(a.timestamp || '') || 0);
+    });
     const getInitialPieceRates = () => ({ ...WORK_LOG_PRICES });
     const getWritableBranchId = () => activeBranchId === 'all' ? currentUser?.branchId || branches[0]?.id || '' : activeBranchId;
     const isPieceBasedEmployee = (type?: Employee['type']) => !type || type === 'CutBase' || type === 'BranchEmployee';
@@ -635,6 +639,7 @@ const EmployeeManagement: React.FC = () => {
 
         setIsGeneratingPDF(true);
         try {
+            const jsPDF = await loadJsPDF();
             const pdf = new jsPDF('p', 'mm', 'a4');
             const pageWidth = pdf.internal.pageSize.getWidth();
             const margin = 10;
@@ -735,11 +740,11 @@ const EmployeeManagement: React.FC = () => {
             pdf.text('PAYMENTS RECEIVED', margin, y);
             y += 6;
             
-            const payments = selectedEmployee.salaryPayments.filter(pay => {
+            const payments = sortSalaryPaymentsNewestFirst(selectedEmployee.salaryPayments.filter(pay => {
                 if (dateFilter.from && pay.date < dateFilter.from) return false;
                 if (dateFilter.to && pay.date > dateFilter.to) return false;
                 return true;
-            });
+            }));
 
             pdf.setFontSize(9);
             pdf.text('Date', margin + 2, y);
@@ -794,7 +799,7 @@ const EmployeeManagement: React.FC = () => {
 
     if (view === 'detail' && selectedEmployee) {
         const workLogs = selectedEmployee.workLogs || [];
-        const salaryPayments = selectedEmployee.salaryPayments || [];
+        const salaryPayments = sortSalaryPaymentsNewestFirst(selectedEmployee.salaryPayments || []);
 
         const filteredWorkLogs = workLogs.filter(log => {
             if (dateFilter.from && log.date < dateFilter.from) return false;
@@ -883,6 +888,24 @@ const EmployeeManagement: React.FC = () => {
               }
             .flex { display: flex; }
             .justify-between { justify-content: space-between; }
+            #print-statement .statement-split {
+              display: grid !important;
+              grid-template-columns: minmax(0, 1fr) max-content;
+              align-items: start;
+              column-gap: 2mm;
+              width: 100%;
+            }
+            #print-statement .statement-split > :first-child {
+              min-width: 0;
+              overflow-wrap: anywhere;
+            }
+            #print-statement .statement-split > :last-child {
+              max-width: 34mm;
+              text-align: right;
+            }
+            #print-statement .statement-amount {
+              white-space: nowrap;
+            }
           }
         `}</style>
 
@@ -1221,10 +1244,10 @@ const EmployeeManagement: React.FC = () => {
                             <div className="bg-emerald-50 rounded-lg p-4 mt-4">
                                 <div className="flex justify-between items-center mb-2">
                                     <span className="text-sm font-bold text-emerald-800">Recent Payment</span>
-                                    <span className="text-xs text-emerald-600">{selectedEmployee.salaryPayments[0]?.date || '-'}</span>
+                                    <span className="text-xs text-emerald-600">{salaryPayments[0]?.date || '-'}</span>
                                 </div>
                                 <div className="text-2xl font-black text-emerald-700">
-                                    Rs. {selectedEmployee.salaryPayments[0]?.amount.toLocaleString() || '0.00'}
+                                    Rs. {salaryPayments[0]?.amount.toLocaleString() || '0.00'}
                                 </div>
                             </div>
                         </div>
@@ -1398,24 +1421,24 @@ const EmployeeManagement: React.FC = () => {
 
                     {/* Employee & Date Info */}
                     <div className="text-sm">
-                        <div className="flex justify-between items-center border-b border-black pb-1 mb-1">
+                        <div className="border-b border-black pb-1 mb-1">
                             <span className="bold uppercase" style={{ fontSize: '13px' }}>Employee: {selectedEmployee.name}</span>
 
                         </div>
-                        <div className="flex justify-between text-[10px] mb-1">
+                        <div className="flex justify-between text-[10px] mb-1 statement-split">
                             <span>Phone: {selectedEmployee.phone}</span>
-                            <span>Date: {new Date().toLocaleDateString()}</span>
+                            <span className="statement-amount">Date: {new Date().toLocaleDateString()}</span>
                         </div>
                         {dateFilter.from && (
-                            <div className="flex justify-between text-[10px]">
+                            <div className="flex justify-between text-[10px] statement-split">
                                 <span className="bold">Period:</span>
                                 <span>{dateFilter.from} to {dateFilter.to || 'Now'}</span>
                             </div>
                         )}
                         {isPieceBasedEmployee(selectedEmployee.type) && (
-                            <div className="flex justify-between text-[10px] mt-1 pt-1 border-t border-dotted border-black">
+                            <div className="flex justify-between text-[10px] mt-1 pt-1 border-t border-dotted border-black statement-split">
                                 <span className="bold uppercase">{selectedEmployee.type === 'BranchEmployee' ? 'Total Piece Count:' : 'Total Dress Count:'}</span>
-                                <span className="bold">{totalDressCount}</span>
+                                <span className="bold statement-amount">{totalDressCount}</span>
                             </div>
                         )}
                     </div>
@@ -1425,25 +1448,25 @@ const EmployeeManagement: React.FC = () => {
                     {/* Work Log Summary */}
                     <div className="text-sm">
                         <div className="bold uppercase mb-2 text-center" style={{ fontSize: '12px' }}>-- Work Log Summary --</div>
-                        <div className="flex justify-between bold text-xs uppercase mb-1">
+                        <div className="flex justify-between bold text-xs uppercase mb-1 statement-split">
                             <span>Description</span>
                             <span>Total</span>
                         </div>
                         {filteredWorkLogs.map(log => (
                             <div key={log.id} className="mb-2">
                                 <div className="bold uppercase" style={{ fontSize: '11px' }}>{log.dressType}</div>
-                                <div className="flex justify-between text-xs">
+                                <div className="flex justify-between text-xs statement-split">
                                     <span>
                                         {log.date} {log.salaryPerHour ? `(Rate: ${log.salaryPerHour})` : `(${log.quantity} x ${log.unitPrice})`}
                                     </span>
-                                    <span className="bold">{log.totalAmount.toFixed(2)}</span>
+                                    <span className="bold statement-amount">{log.totalAmount.toFixed(2)}</span>
                                 </div>
                             </div>
                         ))}
                         <div className="thin-line"></div>
-                        <div className="flex justify-between bold">
+                        <div className="flex justify-between bold statement-split">
                             <span>Total Earned:</span>
-                            <span>Rs. {filteredEarnings.toFixed(2)}</span>
+                            <span className="statement-amount">Rs. {filteredEarnings.toFixed(2)}</span>
                         </div>
                     </div>
 
@@ -1452,23 +1475,23 @@ const EmployeeManagement: React.FC = () => {
                     {/* Payments */}
                     <div className="text-sm">
                         <div className="bold uppercase mb-2 text-center" style={{ fontSize: '12px' }}>-- Payments Received --</div>
-                        <div className="flex justify-between bold text-xs uppercase mb-1">
+                        <div className="flex justify-between bold text-xs uppercase mb-1 statement-split">
                             <span>Date / Note</span>
                             <span>Amount</span>
                         </div>
                         {filteredPayments.map(pay => (
                             <div key={pay.id} className="mb-2">
-                                <div className="flex justify-between text-xs">
+                                <div className="flex justify-between text-xs statement-split">
                                     <span className="bold">{pay.date}</span>
-                                    <span className="bold">{pay.amount.toFixed(2)}</span>
+                                    <span className="bold statement-amount">{pay.amount.toFixed(2)}</span>
                                 </div>
                                 {pay.note && <div className="text-[10px] italic">{pay.note}</div>}
                             </div>
                         ))}
                         <div className="thin-line"></div>
-                        <div className="flex justify-between bold">
+                        <div className="flex justify-between bold statement-split">
                             <span>Received Total:</span>
-                            <span>Rs. {filteredPaid.toFixed(2)}</span>
+                            <span className="statement-amount">Rs. {filteredPaid.toFixed(2)}</span>
                         </div>
                     </div>
 
@@ -1476,9 +1499,9 @@ const EmployeeManagement: React.FC = () => {
 
                     {/* Grand Total */}
                     <div className="text-sm">
-                        <div className="grand-total-section flex justify-between items-center">
+                        <div className="grand-total-section flex justify-between items-center statement-split">
                             <span className="bold uppercase text-sm">{pendingAmount < 0 ? 'Extra Payment:' : 'Pending Salary:'}</span>
-                            <span className="bold" style={{ fontSize: '13px' }}>Rs. {Math.abs(pendingAmount).toLocaleString(undefined, { minimumFractionDigits: 2 })}</span>
+                            <span className="bold statement-amount" style={{ fontSize: '13px' }}>Rs. {Math.abs(pendingAmount).toLocaleString(undefined, { minimumFractionDigits: 2 })}</span>
                         </div>
                     </div>
 

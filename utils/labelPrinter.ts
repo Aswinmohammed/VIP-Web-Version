@@ -225,14 +225,15 @@ export const generateMultipleLabels = (labels: LabelData[]): string => {
 };
 
 export const generateTailorLabelHTML = (tailorName: string): string => {
+  const normalizedName = tailorName.trim().toUpperCase() || 'TAILOR';
+  const displayTailorName = normalizedName.endsWith('TAILOR') ? normalizedName : `${normalizedName}-TAILOR`;
+
   return `
     <!DOCTYPE html>
     <html>
     <head>
       <meta charset="UTF-8">
       <style>
-        @import url('https://fonts.googleapis.com/css2?family=Cinzel:wght@700&family=Inter:wght@400;700;900&display=swap');
-        
         @media print {
           @page {
             size: 2in 1in;
@@ -240,136 +241,87 @@ export const generateTailorLabelHTML = (tailorName: string): string => {
           }
           body {
             margin: 0;
-            padding: 0;
+            padding: 3px;
           }
+        }
+
+        * {
+          box-sizing: border-box;
         }
 
         body {
           margin: 0;
-          padding: 0;
-          font-family: 'Inter', sans-serif;
+          padding: 3px;
+          font-family: 'Segoe UI', Arial, Helvetica, sans-serif;
           width: 2in;
           height: 1in;
+          background-color: #ffffff;
+          color: #000000;
+          overflow: hidden;
+        }
+
+        .label-frame {
+          width: 100%;
+          height: 100%;
+          border: 1.5px solid #000000;
+          border-radius: 3px;
+          padding: 4px 6px;
           display: flex;
           flex-direction: column;
-          justify-content: center;
+          justify-content: space-between;
           align-items: center;
           text-align: center;
-          overflow: hidden;
-          background-color: white;
-          border: 2px solid #000;
-          box-sizing: border-box;
-          padding: 6px;
-          position: relative;
-        }
-
-        .inner-border {
-          position: absolute;
-          top: 2px;
-          left: 2px;
-          right: 2px;
-          bottom: 2px;
-          border: 0.5px solid #000;
-          pointer-events: none;
-        }
-
-        .header {
-          width: 100%;
-          margin-bottom: 2px;
         }
 
         .tailor-name {
-          font-size: 16px;
-          font-weight: 950;
+          width: 100%;
+          font-size: 14px;
+          font-weight: 900;
           text-transform: uppercase;
-          letter-spacing: 1px;
-          color: #000;
-          margin: 0;
-          line-height: 1;
+          letter-spacing: 0.7px;
+          line-height: 1.05;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
         }
 
-        .sn-box {
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          width: 100%;
-          margin: 8px 0;
-        }
-
-        .sn-label {
-          font-size: 12px;
-          font-weight: 800;
-          display: flex;
-          align-items: center;
-          gap: 4px;
-        }
-
-        .dots {
-          border-bottom: 1.5px dotted #000;
-          width: 90px;
-          height: 14px;
-        }
-
-        .footer {
-          width: 100%;
+        .phone-group {
           display: flex;
           flex-direction: column;
+          justify-content: center;
           align-items: center;
+          gap: 1px;
+        }
+
+        .phone-line {
+          font-size: 13.5px;
+          font-weight: 800;
+          letter-spacing: 1.1px;
+          line-height: 1.15;
+          font-variant-numeric: tabular-nums;
+          white-space: nowrap;
         }
 
         .brand-name {
-          font-family: 'Cinzel', serif;
+          width: 100%;
           font-size: 9px;
-          font-weight: 900;
-          letter-spacing: 2px;
-          color: #000;
-          text-transform: uppercase;
-          padding: 0 4px;
-          background: white;
-          z-index: 1;
+          font-weight: 700;
+          letter-spacing: 0.4px;
+          line-height: 1.05;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
         }
-
-        .brand-line {
-          position: absolute;
-          bottom: 12px;
-          left: 10px;
-          right: 10px;
-          height: 0.5px;
-          background: #000;
-        }
-
-        .corner {
-          position: absolute;
-          width: 10px;
-          height: 10px;
-          border-color: #000;
-          border-style: solid;
-          z-index: 2;
-        }
-        .top-left { top: 0; left: 0; border-width: 3px 0 0 3px; }
-        .top-right { top: 0; right: 0; border-width: 3px 3px 0 0; }
-        .bottom-left { bottom: 0; left: 0; border-width: 0 0 3px 3px; }
-        .bottom-right { bottom: 0; right: 0; border-width: 0 3px 3px 0; }
       </style>
     </head>
     <body>
-      <div class="inner-border"></div>
-      <div class="corner top-left"></div>
-      <div class="corner top-right"></div>
-      <div class="corner bottom-left"></div>
-      <div class="corner bottom-right"></div>
-      
-      <div class="header">
-        <div class="tailor-name">${escapeHtml(tailorName.toUpperCase())}</div>
-      </div>
-      
-      <div class="sn-box">
-        <div class="sn-label">ORD-NO: <span class="dots"></span></div>
-      </div>
-      
-      <div class="footer">
-        <div class="brand-line"></div>
-        <div class="brand-name">VIP Tailors & Fashion</div>
+      <div class="label-frame">
+        <div class="tailor-name">${escapeHtml(displayTailorName)}</div>
+        <div class="phone-group">
+          <div class="phone-line">067 434 1177</div>
+          <div class="phone-line">077 777 0811</div>
+        </div>
+        <div class="brand-name">VIP Tailors &amp; Fashion Pvt.</div>
       </div>
     </body>
     </html>

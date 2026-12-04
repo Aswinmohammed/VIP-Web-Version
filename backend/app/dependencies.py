@@ -25,10 +25,27 @@ class AuthenticatedActor(BaseModel):
     branch_id: uuid.UUID | None
     role: UserRole
     username: str
+    is_production_hub: bool | None = None
 
     @property
     def is_master_admin(self) -> bool:
         return self.role == UserRole.MASTER_ADMIN
+
+
+def has_production_access(db: Session, actor: AuthenticatedActor) -> bool:
+    if actor.is_master_admin:
+        return True
+    if actor.branch_id is None:
+        return False
+    if actor.is_production_hub is not None:
+        return actor.is_production_hub
+    is_hub = db.scalar(
+        select(Branch.is_production_hub).where(
+            Branch.id == actor.branch_id,
+            Branch.tenant_id == actor.tenant_id,
+        )
+    )
+    return bool(is_hub)
 
 
 def get_current_actor(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)) -> AuthenticatedActor:
@@ -45,15 +62,16 @@ def get_current_actor(token: str = Depends(oauth2_scheme), db: Session = Depends
     except (KeyError, ValueError, JWTError) as exc:
         raise unauthorized from exc
 
-    user = db.scalar(select(User).where(User.id == actor_id, User.tenant_id == tenant_id, User.is_active.is_(True)))
-    if not user:
+    row = db.execute(
+        select(User, Branch.is_production_hub)
+        .outerjoin(Branch, User.branch_id == Branch.id)
+        .where(User.id == actor_id, User.tenant_id == tenant_id, User.is_active.is_(True))
+    ).first()
+    if not row:
         raise unauthorized
 
-    is_hub = False
-    if user.branch_id:
-        branch = db.get(Branch, user.branch_id)
-        if branch:
-            is_hub = branch.is_production_hub
+    user, branch_is_hub = row
+    is_hub = bool(branch_is_hub)
 
     actor = AuthenticatedActor(
         id=user.id,
@@ -61,6 +79,7 @@ def get_current_actor(token: str = Depends(oauth2_scheme), db: Session = Depends
         branch_id=user.branch_id,
         role=user.role,
         username=user.username,
+        is_production_hub=is_hub,
     )
     set_rls_context(
         db,

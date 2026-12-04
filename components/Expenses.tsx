@@ -3,10 +3,9 @@ import React, { useState, useContext, useMemo, useRef } from 'react';
 import { AppContext } from '../context/AppContext';
 import { Expense } from '../types';
 import { PlusCircle, Trash2, Printer, Download, Loader2 } from 'lucide-react';
-import html2canvas from 'html2canvas';
-import jsPDF from 'jspdf';
 import AdminFilterBar from './AdminFilterBar';
 import { downloadDataUri } from '../utils/downloads';
+import { loadJsPDF } from '../utils/pdfLoaders';
 
 const Expenses: React.FC = () => {
     const context = useContext(AppContext);
@@ -97,6 +96,7 @@ const Expenses: React.FC = () => {
         setIsGenerating(true);
 
         try {
+            const jsPDF = await loadJsPDF();
             const pdf = new jsPDF('p', 'mm', 'a4');
             const pageWidth = pdf.internal.pageSize.getWidth();
             const margin = 15;

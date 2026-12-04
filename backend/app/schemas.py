@@ -234,9 +234,11 @@ class OrderItemRead(ORMModel):
 
 
 class PaymentInput(BaseModel):
+    id: str | None = None
     amount: Decimal = Field(ge=0)
     payment_date: date
     method: PaymentMethod | None = None
+    collection_id: uuid.UUID | None = None
     sub_name: str | None = Field(default=None, max_length=255)
     note: str | None = None
 
@@ -244,6 +246,7 @@ class PaymentInput(BaseModel):
 class PaymentRead(ORMModel):
     id: uuid.UUID
     legacy_id: str | None
+    collection_id: uuid.UUID | None = None
     amount: Decimal
     payment_date: date
     method: PaymentMethod | None
@@ -251,6 +254,57 @@ class PaymentRead(ORMModel):
     note: str | None
     collector_user_id: uuid.UUID | None
     branch_id: uuid.UUID
+
+
+class OrderCollectionItemInput(BaseModel):
+    order_item_id: uuid.UUID
+    quantity: int = Field(ge=1)
+
+
+class OrderCollectionPaymentInput(BaseModel):
+    amount: Decimal = Field(gt=0)
+    payment_date: date
+    method: PaymentMethod | None = None
+    payer_name: str = Field(min_length=1, max_length=255)
+    note: str | None = None
+
+    @field_validator("payer_name")
+    @classmethod
+    def normalize_payer_name(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Payer name is required when recording a collection payment")
+        return normalized
+
+
+class OrderCollectionCreate(BaseModel):
+    received_by: str = Field(min_length=1, max_length=255)
+    note: str | None = None
+    items: list[OrderCollectionItemInput] = Field(min_length=1)
+    payments: list[OrderCollectionPaymentInput] = Field(default_factory=list)
+
+
+class OrderCollectionPaymentRead(PaymentRead):
+    pass
+
+
+class OrderCollectionItemRead(BaseModel):
+    order_item_id: uuid.UUID
+    dress_type: str
+    sub_name: str | None
+    quantity: int
+
+
+class OrderCollectionRead(BaseModel):
+    id: uuid.UUID
+    order_id: uuid.UUID
+    collected_at: datetime
+    received_by: str
+    note: str | None
+    recorded_by_user_id: uuid.UUID | None
+    recorded_by_username: str | None = None
+    items: list[OrderCollectionItemRead]
+    payments: list[OrderCollectionPaymentRead]
 
 
 class InventoryItemBase(BaseModel):
@@ -608,6 +662,11 @@ class SupplierPurchaseInput(BaseModel):
     purchase_date: date
     recorded_at: datetime | None = None
 
+    @field_validator("recorded_at", mode="before")
+    @classmethod
+    def _normalize_recorded_at(cls, value: object) -> object:
+        return _parse_flexible_datetime(value)
+
 
 class SupplierPaymentInput(BaseModel):
     id: str | None = None
@@ -616,6 +675,11 @@ class SupplierPaymentInput(BaseModel):
     method: SupplierPaymentMethod
     recorded_at: datetime | None = None
     note: str | None = None
+
+    @field_validator("recorded_at", mode="before")
+    @classmethod
+    def _normalize_recorded_at(cls, value: object) -> object:
+        return _parse_flexible_datetime(value)
 
 
 class SupplierCreate(BaseModel):

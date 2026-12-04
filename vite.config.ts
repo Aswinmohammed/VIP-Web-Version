@@ -21,6 +21,17 @@ export default defineConfig(({ mode }) => {
         outDir: 'dist',
         assetsDir: 'assets',
         emptyOutDir: true,
+        rollupOptions: {
+          output: {
+            manualChunks: {
+              'react-vendor': ['react', 'react-dom'],
+              charts: ['recharts'],
+              jspdf: ['jspdf'],
+              html2canvas: ['html2canvas'],
+              icons: ['lucide-react'],
+            },
+          },
+        },
       },
       resolve: {
         alias: {

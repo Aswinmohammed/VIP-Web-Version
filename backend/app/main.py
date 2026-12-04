@@ -871,27 +871,38 @@ def ensure_order_constraints_and_indexes() -> None:
         "CREATE INDEX IF NOT EXISTS idx_inventory_items_tenant_name ON inventory_items (tenant_id, name)",
         "CREATE INDEX IF NOT EXISTS idx_material_sales_sale_date ON material_sales (sale_date)",
         "CREATE INDEX IF NOT EXISTS idx_material_sale_items_inventory_id ON material_sale_items (inventory_item_id)",
+        "CREATE INDEX IF NOT EXISTS idx_sms_logs_tenant_created_status ON sms_logs (tenant_id, created_at, status)",
+        "CREATE INDEX IF NOT EXISTS idx_sms_logs_status_scheduled ON sms_logs (status, scheduled_at)",
+        "CREATE EXTENSION IF NOT EXISTS pg_trgm",
+        "CREATE INDEX IF NOT EXISTS idx_customers_name_trgm ON customers USING gin (name gin_trgm_ops)",
+        "CREATE INDEX IF NOT EXISTS idx_orders_number_trgm ON orders USING gin (order_number gin_trgm_ops)",
+        "CREATE INDEX IF NOT EXISTS idx_inventory_name_trgm ON inventory_items USING gin (name gin_trgm_ops)",
+        "CREATE INDEX IF NOT EXISTS idx_inventory_code_trgm ON inventory_items USING gin (item_code gin_trgm_ops)",
     ]
 
-    with engine.begin() as connection:
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
         for statement in statements:
             try:
                 connection.execute(text(statement))
             except Exception as e:
-                # Catch already exists or other non-fatal errors
+                # Catch already exists or other non-fatal errors without aborting remaining statements
                 print(f"[startup] Constraint/Index statement warning: {e}")
 
+
+
+def _run_sms_queue_cycle() -> None:
+    with SessionLocal() as db:
+        processed = process_sms_queue(db)
+        if processed:
+            db.commit()
+        else:
+            db.rollback()
 
 
 async def run_sms_queue_worker(stop_event: asyncio.Event) -> None:
     while not stop_event.is_set():
         try:
-            with SessionLocal() as db:
-                processed = process_sms_queue(db)
-                if processed:
-                    db.commit()
-                else:
-                    db.rollback()
+            await asyncio.to_thread(_run_sms_queue_cycle)
         except Exception:
             logger.exception("SMS queue worker failed")
 
@@ -975,7 +986,8 @@ async def log_requests(request: Request, call_next):
         )
     elif elapsed_ms > 1500:
         logger.warning(
-            "Slow API response method=%s path=%s status=%s elapsed_ms=%.2f",
+            "Slow API response request_id=%s method=%s path=%s status=%s elapsed_ms=%.2f",
+            request_id,
             request.method,
             request.url.path,
             response.status_code,

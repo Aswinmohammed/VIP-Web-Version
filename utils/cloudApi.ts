@@ -10,6 +10,7 @@ import {
   InventoryItem,
   MaterialSale,
   Measurement,
+  OrderCollection,
   Order,
   OrderAction,
   OrderItem,
@@ -126,6 +127,7 @@ type ApiPayment = {
   id: string;
   legacy_id?: string | null;
   branch_id: string;
+  collection_id?: string | null;
   collector_user_id?: string | null;
   amount: number;
   payment_date: string;
@@ -643,6 +645,7 @@ function toPayment(payment: ApiPayment): Payment {
     id: payment.legacy_id || payment.id,
     serverId: payment.id,
     branchId: payment.branch_id,
+    collectionId: payment.collection_id ?? undefined,
     collectorId: payment.collector_user_id ?? undefined,
     amount: Number(payment.amount),
     date: payment.payment_date,
@@ -1010,6 +1013,7 @@ function toSmsCampaign(campaign: ApiSmsCampaign): SmsCampaign {
 
 function fromPayment(payment: Payment) {
   return {
+    id: payment.serverId || payment.id,
     amount: Number(payment.amount || 0),
     payment_date: payment.date,
     method: payment.method || null,
@@ -1034,7 +1038,7 @@ function fromOrder(order: Order) {
     call_history: order.callHistory || [],
     bag_count: order.bagCount ?? null,
     items: order.items.map((item, i) => ({
-      id: item.id,
+      id: item.serverId || item.id,
       dress_type: item.dressType,
       sub_name: item.subName || null,
       inventory_item_id: isUuid(item.inventoryItemId) ? item.inventoryItemId : null,
@@ -1181,29 +1185,37 @@ function fromEmployeeSalaryPayment(payment: SalaryPayment) {
   };
 }
 
+function fromSupplierPurchase(purchase: SupplierPurchase) {
+  return {
+    id: purchase.id || null,
+    description: purchase.description,
+    quantity: purchase.quantity != null ? Number(purchase.quantity) : null,
+    unit_price: purchase.unitPrice != null ? Number(purchase.unitPrice) : null,
+    amount: Number(purchase.amount || 0),
+    purchase_date: purchase.date,
+    recorded_at: toIsoDateTime(purchase.timestamp),
+  };
+}
+
+function fromSupplierPayment(payment: SupplierPayment) {
+  return {
+    id: payment.id || null,
+    amount: Number(payment.amount || 0),
+    payment_date: payment.date,
+    method: payment.method,
+    recorded_at: toIsoDateTime(payment.timestamp),
+    note: payment.note || null,
+  };
+}
+
 function fromSupplier(supplier: Supplier) {
   return {
     branch_id: isUuid(supplier.branchId) ? supplier.branchId : null,
     name: supplier.name,
     phone: supplier.phone || null,
     joined_date: supplier.joinedDate || null,
-    purchases: (supplier.purchases || []).map((purchase) => ({
-      id: purchase.id || null,
-      description: purchase.description,
-      quantity: purchase.quantity != null ? Number(purchase.quantity) : null,
-      unit_price: purchase.unitPrice != null ? Number(purchase.unitPrice) : null,
-      amount: Number(purchase.amount || 0),
-      purchase_date: purchase.date,
-      recorded_at: toIsoDateTime(purchase.timestamp),
-    })),
-    payments: (supplier.payments || []).map((payment) => ({
-      id: payment.id || null,
-      amount: Number(payment.amount || 0),
-      payment_date: payment.date,
-      method: payment.method,
-      recorded_at: toIsoDateTime(payment.timestamp),
-      note: payment.note || null,
-    })),
+    purchases: (supplier.purchases || []).map(fromSupplierPurchase),
+    payments: (supplier.payments || []).map(fromSupplierPayment),
   };
 }
 
@@ -1453,6 +1465,7 @@ export async function addCloudPayment(
     legacy_id?: string | null;
     order_id: string;
     branch_id?: string | null;
+    collection_id?: string | null;
     collector_user_id?: string | null;
     amount: string | number;
     payment_date: string;
@@ -1477,6 +1490,7 @@ export async function addCloudPayment(
     id: response.legacy_id || response.id,
     serverId: response.id,
     branchId: response.branch_id ?? undefined,
+    collectionId: response.collection_id ?? undefined,
     collectorId: response.collector_user_id ?? undefined,
     amount: Number(response.amount),
     date: response.payment_date,
@@ -1484,6 +1498,73 @@ export async function addCloudPayment(
     subName: response.sub_name ?? '',
     note: response.note ?? '',
   };
+}
+
+type ApiOrderCollection = {
+  id: string;
+  order_id: string;
+  collected_at: string;
+  received_by: string;
+  note?: string | null;
+  recorded_by_user_id?: string | null;
+  recorded_by_username?: string | null;
+  items: Array<{
+    order_item_id: string;
+    dress_type: string;
+    sub_name?: string | null;
+    quantity: number;
+  }>;
+  payments: ApiPayment[];
+};
+
+function toOrderCollection(collection: ApiOrderCollection): OrderCollection {
+  return {
+    id: collection.id,
+    orderId: collection.order_id,
+    collectedAt: collection.collected_at,
+    receivedBy: collection.received_by,
+    note: collection.note ?? undefined,
+    recordedByUserId: collection.recorded_by_user_id ?? undefined,
+    recordedByUsername: collection.recorded_by_username ?? undefined,
+    items: collection.items.map((item) => ({
+      orderItemId: item.order_item_id,
+      dressType: item.dress_type,
+      subName: item.sub_name ?? undefined,
+      quantity: item.quantity,
+    })),
+    payments: collection.payments.map(toPayment),
+  };
+}
+
+export async function fetchOrderCollections(token: string, orderServerId: string): Promise<OrderCollection[]> {
+  const response = await apiRequest<ApiOrderCollection[]>(`/orders/${encodeURIComponent(orderServerId)}/collections`, {
+    headers: jsonHeaders(token),
+  });
+  return response.map(toOrderCollection);
+}
+
+export async function createOrderCollection(
+  token: string,
+  orderServerId: string,
+  payload: {
+    received_by: string;
+    note?: string;
+    items: Array<{ order_item_id: string; quantity: number }>;
+    payments?: Array<{
+      amount: number;
+      payment_date: string;
+      method?: Payment['method'];
+      payer_name: string;
+      note?: string;
+    }>;
+  },
+): Promise<OrderCollection> {
+  const response = await apiRequest<ApiOrderCollection>(`/orders/${encodeURIComponent(orderServerId)}/collections`, {
+    method: 'POST',
+    headers: jsonHeaders(token),
+    body: JSON.stringify(payload),
+  });
+  return toOrderCollection(response);
 }
 
 export async function fetchProductionNotifications(
@@ -1851,6 +1932,94 @@ export async function deleteCloudSupplier(token: string, supplierId: string): Pr
     method: 'DELETE',
     headers: jsonHeaders(token),
   });
+}
+
+export async function createCloudSupplierPurchase(
+  token: string,
+  supplierId: string,
+  purchase: SupplierPurchase,
+): Promise<SupplierPurchase> {
+  const response = await apiRequest<ApiSupplierPurchase>(`/suppliers/${encodeURIComponent(supplierId)}/purchases`, {
+    method: 'POST',
+    headers: jsonHeaders(token),
+    body: JSON.stringify(fromSupplierPurchase(purchase)),
+  });
+  return toSupplierPurchase(response);
+}
+
+export async function updateCloudSupplierPurchase(
+  token: string,
+  supplierId: string,
+  purchaseId: string,
+  purchase: SupplierPurchase,
+): Promise<SupplierPurchase> {
+  const response = await apiRequest<ApiSupplierPurchase>(
+    `/suppliers/${encodeURIComponent(supplierId)}/purchases/${encodeURIComponent(purchaseId)}`,
+    {
+      method: 'PUT',
+      headers: jsonHeaders(token),
+      body: JSON.stringify(fromSupplierPurchase(purchase)),
+    },
+  );
+  return toSupplierPurchase(response);
+}
+
+export async function deleteCloudSupplierPurchase(
+  token: string,
+  supplierId: string,
+  purchaseId: string,
+): Promise<void> {
+  await apiRequest<void>(
+    `/suppliers/${encodeURIComponent(supplierId)}/purchases/${encodeURIComponent(purchaseId)}`,
+    {
+      method: 'DELETE',
+      headers: jsonHeaders(token),
+    },
+  );
+}
+
+export async function createCloudSupplierPayment(
+  token: string,
+  supplierId: string,
+  payment: SupplierPayment,
+): Promise<SupplierPayment> {
+  const response = await apiRequest<ApiSupplierPayment>(`/suppliers/${encodeURIComponent(supplierId)}/payments`, {
+    method: 'POST',
+    headers: jsonHeaders(token),
+    body: JSON.stringify(fromSupplierPayment(payment)),
+  });
+  return toSupplierPayment(response);
+}
+
+export async function updateCloudSupplierPayment(
+  token: string,
+  supplierId: string,
+  paymentId: string,
+  payment: SupplierPayment,
+): Promise<SupplierPayment> {
+  const response = await apiRequest<ApiSupplierPayment>(
+    `/suppliers/${encodeURIComponent(supplierId)}/payments/${encodeURIComponent(paymentId)}`,
+    {
+      method: 'PUT',
+      headers: jsonHeaders(token),
+      body: JSON.stringify(fromSupplierPayment(payment)),
+    },
+  );
+  return toSupplierPayment(response);
+}
+
+export async function deleteCloudSupplierPayment(
+  token: string,
+  supplierId: string,
+  paymentId: string,
+): Promise<void> {
+  await apiRequest<void>(
+    `/suppliers/${encodeURIComponent(supplierId)}/payments/${encodeURIComponent(paymentId)}`,
+    {
+      method: 'DELETE',
+      headers: jsonHeaders(token),
+    },
+  );
 }
 
 export async function fetchCloudSmsSettings(token: string): Promise<SmsSettings> {

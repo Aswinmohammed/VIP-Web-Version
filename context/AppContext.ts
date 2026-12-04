@@ -1,6 +1,6 @@
 
 import { createContext, Dispatch, SetStateAction } from 'react';
-import { Branch, CurrentUser, Customer, Order, InventoryItem, Expense, Settings, MaterialSale, Employee, SalaryPayment, Supplier, WorkLog, OrderAction, Page } from '../types';
+import { Branch, CurrentUser, Customer, Order, InventoryItem, Expense, Settings, MaterialSale, Employee, SalaryPayment, Supplier, SupplierPayment, SupplierPurchase, WorkLog, OrderAction, Page } from '../types';
 
 interface AppContextType {
   isCloudMode: boolean;
@@ -27,6 +27,12 @@ interface AppContextType {
   saveEmployeeSalaryPayment: (employeeId: string, payment: SalaryPayment) => Promise<SalaryPayment>;
   deleteEmployeeSalaryPayment: (employeeId: string, paymentId: string) => Promise<void>;
   clearEmployeeSalaryDetails: (employeeId: string) => Promise<void>;
+  saveSupplierRecord: (supplier: Supplier) => Promise<Supplier>;
+  deleteSupplierRecord: (supplierId: string) => Promise<void>;
+  saveSupplierPurchase: (supplierId: string, purchase: SupplierPurchase) => Promise<SupplierPurchase>;
+  deleteSupplierPurchase: (supplierId: string, purchaseId: string) => Promise<void>;
+  saveSupplierPayment: (supplierId: string, payment: SupplierPayment) => Promise<SupplierPayment>;
+  deleteSupplierPayment: (supplierId: string, paymentId: string) => Promise<void>;
   refreshCloudData: (options?: { silent?: boolean }) => Promise<void>;
   isPageLoading: boolean;
   pageLoadingLabel: string;

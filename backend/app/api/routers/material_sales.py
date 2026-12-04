@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import uuid
+from datetime import datetime, timezone
 from decimal import Decimal
+import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
@@ -28,19 +29,31 @@ def _get_material_sale_or_404(db: Session, actor: AuthenticatedActor, sale_id: u
     return sale
 
 
+def _lock_inventory_items(db: Session, actor: AuthenticatedActor, items: list) -> dict[uuid.UUID, InventoryItem]:
+    """Fetch and lock referenced inventory rows in deterministic ID order."""
+    item_ids = sorted({item.inventory_item_id for item in items if getattr(item, "inventory_item_id", None)})
+    if not item_ids:
+        return {}
+    locked_items = db.scalars(
+        apply_branch_scope(
+            select(InventoryItem)
+            .where(InventoryItem.id.in_(item_ids))
+            .order_by(InventoryItem.id.asc()),
+            InventoryItem,
+            actor,
+        ).with_for_update()
+    )
+    return {inv_item.id: inv_item for inv_item in locked_items}
+
+
 def _deduct_inventory_stock(db: Session, actor: AuthenticatedActor, items: list) -> None:
     """Deduct stock from inventory for each sale item. Raises 400 if insufficient stock."""
-    from datetime import datetime
+    locked_by_id = _lock_inventory_items(db, actor, items)
+    now = datetime.now(timezone.utc)
     for item_payload in items:
         if not item_payload.inventory_item_id:
             continue
-        inv_item = db.scalar(
-            apply_branch_scope(
-                select(InventoryItem).where(InventoryItem.id == item_payload.inventory_item_id),
-                InventoryItem,
-                actor,
-            ).with_for_update()
-        )
+        inv_item = locked_by_id.get(item_payload.inventory_item_id)
         if inv_item is None:
             continue
         new_qty = inv_item.quantity - item_payload.quantity
@@ -50,32 +63,41 @@ def _deduct_inventory_stock(db: Session, actor: AuthenticatedActor, items: list)
                 detail=f"Insufficient stock for '{inv_item.name}'. Available: {inv_item.quantity}, requested: {item_payload.quantity}",
             )
         inv_item.quantity = new_qty
-        inv_item.last_updated = datetime.utcnow()
+        inv_item.last_updated = now
 
 
 def _restore_inventory_stock(db: Session, actor: AuthenticatedActor, sale_items: list) -> None:
-    """Restore inventory stock when a sale is deleted."""
-    from datetime import datetime
+    """Restore inventory stock when a sale is edited or deleted."""
+    locked_by_id = _lock_inventory_items(db, actor, sale_items)
+    now = datetime.now(timezone.utc)
     for item in sale_items:
         if not item.inventory_item_id:
             continue
-        inv_item = db.scalar(
-            apply_branch_scope(
-                select(InventoryItem).where(InventoryItem.id == item.inventory_item_id),
-                InventoryItem,
-                actor,
-            ).with_for_update()
-        )
+        inv_item = locked_by_id.get(item.inventory_item_id)
         if inv_item is None:
             continue
         inv_item.quantity = inv_item.quantity + item.quantity
-        inv_item.last_updated = datetime.utcnow()
+        inv_item.last_updated = now
 
 
-def _replace_material_sale_items(db: Session, actor: AuthenticatedActor, sale: MaterialSale, payload: MaterialSaleCreate) -> None:
-    for item in list(sale.items):
+def _replace_material_sale_items(
+    db: Session,
+    actor: AuthenticatedActor,
+    sale: MaterialSale,
+    payload: MaterialSaleCreate,
+    *,
+    restore_existing: bool = False,
+) -> None:
+    existing_items = list(sale.items)
+    if restore_existing and existing_items:
+        _restore_inventory_stock(db, actor, existing_items)
+
+    for item in existing_items:
         db.delete(item)
     db.flush()
+
+    if restore_existing:
+        _deduct_inventory_stock(db, actor, payload.items)
 
     for item_payload in payload.items:
         db.add(
@@ -139,7 +161,7 @@ def create_material_sale(
     )
     db.add(sale)
     db.flush()
-    _replace_material_sale_items(db, actor, sale, payload)
+    _replace_material_sale_items(db, actor, sale, payload, restore_existing=False)
     db.commit()
     return _get_material_sale_or_404(db, actor, sale.id)
 
@@ -165,7 +187,7 @@ def update_material_sale(
     sale.payment_method = payload.payment_method
     sale.customer_name = payload.customer_name
     sale.status = payload.status
-    _replace_material_sale_items(db, actor, sale, payload)
+    _replace_material_sale_items(db, actor, sale, payload, restore_existing=True)
     db.commit()
     return _get_material_sale_or_404(db, actor, sale.id)
 

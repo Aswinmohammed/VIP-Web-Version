@@ -3,10 +3,10 @@ import { Page, Order, TodayCheckedInEmployee } from '../types';
 import { AppContext } from '../context/AppContext';
 import { Users, ShoppingCart, Package, BarChart2, ArrowUpRight, Coins, Receipt, X, Download, Loader2, Clock } from 'lucide-react';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
-import { jsPDF } from 'jspdf';
 import AdminFilterBar from './AdminFilterBar';
 import { downloadDataUri } from '../utils/downloads';
 import { calculateOrderTotals } from '../utils/orderUtils';
+import { loadJsPDF } from '../utils/pdfLoaders';
 import { fetchCloudTodayCheckedInEmployees } from '../utils/cloudApi';
 
 interface DashboardProps {
@@ -105,6 +105,22 @@ const Dashboard: React.FC<DashboardProps> = ({ navigate }) => {
     return method || 'Cash';
   };
 
+  const customerNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    customers.forEach((c) => {
+      map.set(c.id, c.name);
+    });
+    return map;
+  }, [customers]);
+
+  const branchCodeMap = useMemo(() => {
+    const map = new Map<string, string>();
+    branches.forEach((b) => {
+      if (b.code) map.set(b.id, b.code);
+    });
+    return map;
+  }, [branches]);
+
   const todaysPayments = useMemo(() => {
     const list: { customer: string; orderId: string; branchCode: string; amount: number; type: string; method: string }[] = [];
 
@@ -113,11 +129,11 @@ const Dashboard: React.FC<DashboardProps> = ({ navigate }) => {
       const isWalkIn = !order.customerId || order.customerId === '' || order.customerName === 'Walk-in';
       const cust = isWalkIn
         ? 'Walk-in'
-        : (customers.find(c => c.id === order.customerId)?.name || order.customerName || 'Unknown');
+        : (customerNameMap.get(order.customerId) || order.customerName || 'Unknown');
 
-      // Resolve branch code: prefer order.branchCode, fallback to branches list
+      // Resolve branch code: prefer order.branchCode, fallback to branchCodeMap
       const branchCode = order.branchCode
-        || branches.find(b => b.id === order.branchId)?.code
+        || branchCodeMap.get(order.branchId)
         || getBranchName(order.branchId)
         || '—';
 
@@ -149,7 +165,7 @@ const Dashboard: React.FC<DashboardProps> = ({ navigate }) => {
     // Process Material Sales
     materialSales.forEach(sale => {
       if (sale.date === todayStr) {
-        const branchCode = branches.find(b => b.id === sale.branchId)?.code
+        const branchCode = branchCodeMap.get(sale.branchId)
           || getBranchName(sale.branchId)
           || '—';
         list.push({
@@ -164,10 +180,13 @@ const Dashboard: React.FC<DashboardProps> = ({ navigate }) => {
     });
 
     return list;
-  }, [orders, customers, branches, getBranchName, todayStr, materialSales]);
+  }, [orders, customerNameMap, branchCodeMap, getBranchName, todayStr, materialSales]);
 
-  const todaysNetCash = todaysPayments.reduce((sum, p) => sum + p.amount, 0);
-  const pendingOrdersCount = orders.filter(o => o.status === 'Pending' || o.status === 'Hold' || o.status === 'In Progress').length;
+  const todaysNetCash = useMemo(() => todaysPayments.reduce((sum, p) => sum + p.amount, 0), [todaysPayments]);
+  const pendingOrdersCount = useMemo(
+    () => orders.filter(o => o.status === 'Pending' || o.status === 'Hold' || o.status === 'In Progress').length,
+    [orders]
+  );
   const todaysPaymentBreakdown = useMemo(() => {
     return todaysPayments.reduce<Record<string, number>>((totals, payment) => {
       const method = normalizePaymentMethod(payment.method);
@@ -189,8 +208,8 @@ const Dashboard: React.FC<DashboardProps> = ({ navigate }) => {
     );
   }, [employees, todayStr]);
 
-  const totalExpensesToday = todaysExpenses.reduce((sum, e) => sum + e.amount, 0);
-  const totalSalariesToday = todaysSalaries.reduce((sum, s) => sum + s.amount, 0);
+  const totalExpensesToday = useMemo(() => todaysExpenses.reduce((sum, e) => sum + e.amount, 0), [todaysExpenses]);
+  const totalSalariesToday = useMemo(() => todaysSalaries.reduce((sum, s) => sum + s.amount, 0), [todaysSalaries]);
   const netCashInHand = todaysNetCash - totalExpensesToday - totalSalariesToday;
   const handOnCash = netCashInHand - (todaysPaymentBreakdown.Card || 0);
 
@@ -212,6 +231,7 @@ const Dashboard: React.FC<DashboardProps> = ({ navigate }) => {
     setIsGeneratingReport(true);
 
     try {
+      const jsPDF = await loadJsPDF();
       const pdf = new jsPDF('p', 'mm', 'a4');
       const pageWidth = pdf.internal.pageSize.getWidth();
       const margin = 15;

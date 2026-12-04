@@ -2,9 +2,9 @@ import React, { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { AppContext } from '../context/AppContext';
 import { InventoryItem } from '../types';
 import { PlusCircle, Edit, Trash2, Download, Loader2, Printer, AlertCircle, Tag, X } from 'lucide-react';
-import jsPDF from 'jspdf';
 import AdminFilterBar from './AdminFilterBar';
 import { downloadDataUri } from '../utils/downloads';
+import { loadJsPDF } from '../utils/pdfLoaders';
 import JsBarcode from 'jsbarcode';
 
 // Removed createInventoryCode since backend handles it
@@ -407,6 +407,7 @@ const Inventory: React.FC = () => {
     setIsGenerating(true);
 
     try {
+      const jsPDF = await loadJsPDF();
       const pdf = new jsPDF('p', 'mm', 'a4');
       const pageWidth = pdf.internal.pageSize.getWidth();
       const margin = 10;

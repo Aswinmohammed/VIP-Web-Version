@@ -1,16 +1,16 @@
 
 import React, { useEffect, useState, useContext, useMemo, useRef, useCallback } from 'react';
 import { AppContext } from '../context/AppContext';
-import { Order, Page, OrderItem, Measurement } from '../types';
-import { PlusCircle, Search, Eye, Edit, Trash2, Scissors, X, Printer, CheckSquare, Download, Loader2, StickyNote, Filter, Phone, Package, PhoneCall, Copy, Check, BellRing, MessageSquare, Send, Tag } from 'lucide-react';
-import html2canvas from 'html2canvas';
-import { jsPDF } from 'jspdf';
+import { Order, Page, OrderItem, Measurement, OrderCollection } from '../types';
+import { PlusCircle, Search, Eye, Edit, Trash2, Scissors, X, Printer, CheckSquare, Download, Loader2, StickyNote, Filter, Phone, Package, PackageCheck, PhoneCall, Copy, Check, BellRing, MessageSquare, Send, Tag } from 'lucide-react';
 import DressQuantityTracker from './DressQuantityTracker';
+import OrderCollectionsModal from './OrderCollectionsModal';
 import { fetchCloudOrder, fetchProductionNotifications, fetchCloudOrderSearch, sendCloudOrderSms, sendCloudPackedOrdersSms } from '../utils/cloudApi';
 import AdminFilterBar from './AdminFilterBar';
 import { downloadDataUri } from '../utils/downloads';
 import { calculateOrderTotals } from '../utils/orderUtils';
 import { printLabel } from '../utils/labelPrinter';
+import { loadHtml2Canvas, loadJsPDF } from '../utils/pdfLoaders';
 
 const OWNER_CONTACT_PHONE = '077 777 0811';
 const OWNER_CONTACT_INDENT = '                             ';
@@ -242,6 +242,7 @@ const MeasurementModal: React.FC<{ order: Order; customerName: string; customerP
 
     setIsGenerating(true);
     try {
+      const [html2canvas, jsPDF] = await Promise.all([loadHtml2Canvas(), loadJsPDF()]);
       const canvas = await html2canvas(element, {
         scale: 2,
         useCORS: true,
@@ -279,7 +280,14 @@ const MeasurementModal: React.FC<{ order: Order; customerName: string; customerP
               <Scissors className="w-7 h-7 text-white" />
             </div>
             <div>
-              <h2 className="text-2xl font-black italic uppercase tracking-tighter text-white">Cutting Center</h2>
+              <div className="flex items-center gap-3">
+                <h2 className="text-2xl font-black italic uppercase tracking-tighter text-white">Cutting Center</h2>
+                {order.emergency && (
+                  <span className="px-2.5 py-0.5 bg-red-600 text-white text-[11px] font-black uppercase tracking-wider rounded-full border border-red-300 shadow-sm">
+                    Emergency
+                  </span>
+                )}
+              </div>
               <p className="text-slate-400 text-[11px] font-bold uppercase tracking-[0.2em] mt-1">{customerName} • {formatOrderId(order.id)}</p>
             </div>
           </div>
@@ -316,6 +324,11 @@ const MeasurementModal: React.FC<{ order: Order; customerName: string; customerP
                   <span className="bg-[#111827] text-white rounded-lg w-9 h-9 flex items-center justify-center mr-4 font-black text-sm shadow-md">{item.itemIndex !== undefined ? item.itemIndex + 1 : index + 1}</span>
                   <h3 className="font-black text-[#111827] uppercase tracking-tight text-xl">{item.dressType}</h3>
                   {item.subName && <span className="ml-3 text-sm font-bold text-slate-500">{item.subName}</span>}
+                  {order.emergency && (
+                    <span className="ml-3 px-2.5 py-1 bg-red-100 text-red-700 border border-red-300 rounded-md text-xs font-black uppercase tracking-wider">
+                      Emergency
+                    </span>
+                  )}
                 </div>
                 <div className="flex items-center gap-3">
                   <button
@@ -428,8 +441,25 @@ const MeasurementModal: React.FC<{ order: Order; customerName: string; customerP
               </div>
             </div>
             <div className="text-sm">
-              <div className="flex justify-between mt-1">
+              <div className="flex justify-between mt-1" style={{ alignItems: 'center', gap: '4px' }}>
                 <span><span className="bold">Name:</span> {customerName}</span>
+                {order.emergency && (
+                  <span
+                    className="bold uppercase"
+                    style={{
+                      fontSize: '13px',
+                      fontWeight: 900,
+                      border: '1.5px solid black',
+                      padding: '1px 6px',
+                      borderRadius: '3px',
+                      letterSpacing: '0.8px',
+                      whiteSpace: 'nowrap',
+                      flexShrink: 0,
+                    }}
+                  >
+                    EMERGENCY
+                  </span>
+                )}
               </div>
               <div className="flex justify-between mt-1">
                 <span><span className="bold">Type:</span> {item.dressType}</span>
@@ -675,6 +705,7 @@ const CompletedModal: React.FC<CompletedModalProps> = ({ onClose, fromDate, toDa
     setIsGenerating(true);
 
     try {
+      const jsPDF = await loadJsPDF();
       const pdf = new jsPDF('p', 'mm', 'a4');
       const pageWidth = pdf.internal.pageSize.getWidth();
       const margin = 12;
@@ -1044,6 +1075,7 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
   const [viewingMeasurementsOrder, setViewingMeasurementsOrder] = useState<Order | null>(null);
   const [completedModalOpen, setCompletedModalOpen] = useState(false);
   const [trackingOrder, setTrackingOrder] = useState<Order | null>(null);
+  const [collectionOrder, setCollectionOrder] = useState<Order | null>(null);
   const [branchNotifications, setBranchNotifications] = useState<Array<{ branchId: string; branchName: string; latestOrderNumber: string; count: number }>>([]);
   const [isGeneratingEmergencyPdf, setIsGeneratingEmergencyPdf] = useState(false);
 
@@ -1140,7 +1172,10 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
   }, [debouncedSearchTerm, statusFilter, fromDate, toDate, accessToken, activeBranchId, currentUser, isAllBranchesScope]);
 
   useEffect(() => {
-    if (!accessToken || !currentBranch || !currentBranch.accessAreas.includes('orders')) {
+    const canLoadProductionNotifications =
+      currentUser?.role === 'master_admin' || currentBranch?.isProductionHub === true;
+
+    if (!accessToken || !canLoadProductionNotifications) {
       setBranchNotifications([]);
       return;
     }
@@ -1174,7 +1209,7 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
       isCancelled = true;
       window.clearInterval(intervalId);
     };
-  }, [accessToken, currentBranch]);
+  }, [accessToken, currentBranch?.isProductionHub, currentUser?.role]);
 
   const handleToggleCut = async (itemId: string) => {
     if (!viewingMeasurementsOrder) return;
@@ -1415,6 +1450,15 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
   const canEditOrder = canUseOrderAction('edit');
   const canDeleteOrder = canUseOrderAction('delete');
   const canFilterProductionStatuses = isAllBranchesScope || currentBranch?.isProductionHub || canTrackCompletion;
+
+  const handleCollectionSaved = (collection: OrderCollection) => {
+    if (collection.payments.length === 0) return;
+    setOrders((currentOrders) => currentOrders.map((currentOrder) => (
+      currentOrder.id === collectionOrder?.id
+        ? { ...currentOrder, payments: [...(currentOrder.payments || []), ...collection.payments] }
+        : currentOrder
+    )));
+  };
   const statusOptions = [
     { label: 'All Status', value: 'All' },
     { label: 'Pending', value: 'Pending' },
@@ -1438,6 +1482,7 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
     const emergencyOrders = filteredOrders; // already filtered to Emergency by statusFilter
 
     try {
+      const jsPDF = await loadJsPDF();
       const pdf = new jsPDF('p', 'mm', 'a4');
       const pageWidth = pdf.internal.pageSize.getWidth();
       const margin = 12;
@@ -1672,6 +1717,7 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
             <div className="mt-4 flex flex-wrap gap-2">
               {canOpenCutSheet && <button onClick={() => void openCutSheet(order)} className="rounded-lg bg-indigo-50 p-2 text-indigo-600" title="Cut Sheet"><Scissors size={18} /></button>}
               {canTrackCompletion && <button onClick={() => setTrackingOrder(order)} className="rounded-lg bg-orange-50 p-2 text-orange-600" title="Track Dress Completion"><Package size={18} /></button>}
+              {canEditOrder && <button onClick={() => setCollectionOrder(order)} disabled={!order.serverId} className="rounded-lg bg-emerald-50 p-2 text-emerald-700 disabled:opacity-40" title="Record dress collection"><PackageCheck size={18} /></button>}
               {canOpenInvoice && <button onClick={() => navigate('Invoice', order.id)} className="rounded-lg bg-slate-100 p-2 text-slate-600" title="Invoice"><Eye size={18} /></button>}
               {canEditOrder && <button onClick={() => navigate('Edit Order', order.id)} className="rounded-lg bg-blue-50 p-2 text-blue-600" title="Edit"><Edit size={18} /></button>}
               {canDeleteOrder && <button onClick={() => handleDelete(order.id)} className="rounded-lg bg-red-50 p-2 text-red-600" title="Delete"><Trash2 size={18} /></button>}
@@ -1782,6 +1828,7 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
                   <td className="px-6 py-4 flex justify-center space-x-1">
                     {canOpenCutSheet && <button onClick={() => void openCutSheet(order)} className="p-1.5 text-indigo-600 bg-indigo-50 hover:bg-indigo-100 rounded-md" title="Cut Sheet"><Scissors size={18} /></button>}
                     {canTrackCompletion && <button onClick={() => setTrackingOrder(order)} className="p-1.5 text-orange-600 bg-orange-50 hover:bg-orange-100 rounded-md" title="Track Dress Completion"><Package size={18} /></button>}
+                    {canEditOrder && <button onClick={() => setCollectionOrder(order)} disabled={!order.serverId} className="p-1.5 text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded-md disabled:opacity-40" title="Record dress collection"><PackageCheck size={18} /></button>}
                     {canOpenInvoice && <button onClick={() => navigate('Invoice', order.id)} className="p-1.5 text-gray-600 hover:bg-gray-100 rounded-md" title="Invoice"><Eye size={18} /></button>}
                     {canEditOrder && <button onClick={() => navigate('Edit Order', order.id)} className="p-1.5 text-blue-600 bg-blue-50 hover:bg-blue-100 rounded-md" title="Edit"><Edit size={18} /></button>}
                     {canDeleteOrder && <button onClick={() => handleDelete(order.id)} className="p-1.5 text-red-600 bg-red-50 hover:bg-red-100 rounded-md" title="Delete"><Trash2 size={18} /></button>}
@@ -1816,6 +1863,14 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
           onToggleCut={handleToggleCut}
           onMarkAllCut={handleMarkAllCut}
           onUpdateStatus={handleUpdateStatus}
+        />
+      )}
+      {collectionOrder && accessToken && collectionOrder.serverId && (
+        <OrderCollectionsModal
+          order={collectionOrder}
+          token={accessToken}
+          onClose={() => setCollectionOrder(null)}
+          onSaved={handleCollectionSaved}
         />
       )}
       {completedModalOpen && <CompletedModal onClose={() => setCompletedModalOpen(false)} fromDate={fromDate} toDate={toDate} navigate={navigate} />}

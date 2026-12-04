@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import uuid
+from collections import OrderedDict
 from datetime import date, datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import or_, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from backend.app.database import get_db
@@ -15,11 +16,36 @@ from backend.app.schemas import (
     SupplierChequeRead,
     SupplierChequeStatusUpdate,
     SupplierCreate,
+    SupplierPaymentInput,
+    SupplierPaymentRead,
+    SupplierPurchaseInput,
+    SupplierPurchaseRead,
     SupplierRead,
 )
 
 
 router = APIRouter(prefix="/suppliers", tags=["suppliers"])
+
+
+def _parse_uuid(value: str) -> uuid.UUID | None:
+    try:
+        return uuid.UUID(str(value))
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def _dedupe_items_by_legacy_id[T](items: list[T], id_getter) -> list[T]:
+    deduped: "OrderedDict[str, T]" = OrderedDict()
+    without_legacy_id: list[T] = []
+
+    for item in items:
+        legacy_id = id_getter(item)
+        if legacy_id:
+            deduped[str(legacy_id)] = item
+        else:
+            without_legacy_id.append(item)
+
+    return [*deduped.values(), *without_legacy_id]
 
 
 def _get_supplier_or_404(db: Session, actor: AuthenticatedActor, supplier_id: uuid.UUID) -> Supplier:
@@ -36,43 +62,112 @@ def _get_supplier_or_404(db: Session, actor: AuthenticatedActor, supplier_id: uu
     return supplier
 
 
+def _get_supplier_purchase_or_404(
+    db: Session,
+    actor: AuthenticatedActor,
+    supplier: Supplier,
+    purchase_id: str,
+) -> SupplierPurchase:
+    parsed_id = _parse_uuid(purchase_id)
+    stmt = select(SupplierPurchase).where(
+        SupplierPurchase.supplier_id == supplier.id,
+        SupplierPurchase.tenant_id == actor.tenant_id,
+    )
+    if parsed_id:
+        stmt = stmt.where(or_(SupplierPurchase.id == parsed_id, SupplierPurchase.legacy_id == purchase_id))
+    else:
+        stmt = stmt.where(SupplierPurchase.legacy_id == purchase_id)
+
+    purchase = db.scalar(stmt)
+    if not purchase:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier purchase not found")
+    return purchase
+
+
+def _get_supplier_payment_or_404(
+    db: Session,
+    actor: AuthenticatedActor,
+    supplier: Supplier,
+    payment_id: str,
+) -> SupplierPayment:
+    parsed_id = _parse_uuid(payment_id)
+    stmt = select(SupplierPayment).where(
+        SupplierPayment.supplier_id == supplier.id,
+        SupplierPayment.tenant_id == actor.tenant_id,
+    )
+    if parsed_id:
+        stmt = stmt.where(or_(SupplierPayment.id == parsed_id, SupplierPayment.legacy_id == payment_id))
+    else:
+        stmt = stmt.where(SupplierPayment.legacy_id == payment_id)
+
+    payment = db.scalar(stmt)
+    if not payment:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier payment not found")
+    return payment
+
+
+def _apply_purchase_payload(
+    purchase: SupplierPurchase,
+    supplier: Supplier,
+    actor: AuthenticatedActor,
+    payload: SupplierPurchaseInput,
+) -> None:
+    purchase.tenant_id = actor.tenant_id
+    purchase.branch_id = supplier.branch_id
+    purchase.supplier_id = supplier.id
+    purchase.legacy_id = payload.id
+    purchase.description = payload.description
+    purchase.quantity = payload.quantity
+    purchase.unit_price = payload.unit_price
+    purchase.amount = payload.amount
+    purchase.purchase_date = payload.purchase_date
+    purchase.recorded_at = payload.recorded_at
+
+
+def _apply_payment_payload(
+    payment: SupplierPayment,
+    supplier: Supplier,
+    actor: AuthenticatedActor,
+    payload: SupplierPaymentInput,
+) -> None:
+    payment.tenant_id = actor.tenant_id
+    payment.branch_id = supplier.branch_id
+    payment.supplier_id = supplier.id
+    payment.legacy_id = payload.id
+    payment.amount = payload.amount
+    payment.payment_date = payload.payment_date
+    payment.method = payload.method
+    payment.recorded_at = payload.recorded_at
+    payment.note = payload.note
+
+
 def _replace_supplier_children(db: Session, actor: AuthenticatedActor, supplier: Supplier, payload: SupplierCreate) -> None:
-    for purchase in list(supplier.purchases):
-        db.delete(purchase)
-    for payment in list(supplier.payments):
-        db.delete(payment)
+    db.execute(
+        delete(SupplierPurchase).where(
+            SupplierPurchase.supplier_id == supplier.id,
+            SupplierPurchase.tenant_id == actor.tenant_id,
+        )
+    )
+    db.execute(
+        delete(SupplierPayment).where(
+            SupplierPayment.supplier_id == supplier.id,
+            SupplierPayment.tenant_id == actor.tenant_id,
+        )
+    )
     db.flush()
 
-    for purchase_payload in payload.purchases:
-        db.add(
-            SupplierPurchase(
-                tenant_id=actor.tenant_id,
-                branch_id=supplier.branch_id,
-                supplier_id=supplier.id,
-                legacy_id=purchase_payload.id,
-                description=purchase_payload.description,
-                quantity=purchase_payload.quantity,
-                unit_price=purchase_payload.unit_price,
-                amount=purchase_payload.amount,
-                purchase_date=purchase_payload.purchase_date,
-                recorded_at=purchase_payload.recorded_at,
-            )
-        )
+    purchases_to_insert = _dedupe_items_by_legacy_id(payload.purchases, lambda purchase: purchase.id)
+    payments_to_insert = _dedupe_items_by_legacy_id(payload.payments, lambda payment: payment.id)
 
-    for payment_payload in payload.payments:
-        db.add(
-            SupplierPayment(
-                tenant_id=actor.tenant_id,
-                branch_id=supplier.branch_id,
-                supplier_id=supplier.id,
-                legacy_id=payment_payload.id,
-                amount=payment_payload.amount,
-                payment_date=payment_payload.payment_date,
-                method=payment_payload.method,
-                recorded_at=payment_payload.recorded_at,
-                note=payment_payload.note,
-            )
-        )
+    for purchase_payload in purchases_to_insert:
+        purchase = SupplierPurchase()
+        _apply_purchase_payload(purchase, supplier, actor, purchase_payload)
+        db.add(purchase)
+
+    for payment_payload in payments_to_insert:
+        payment = SupplierPayment()
+        _apply_payment_payload(payment, supplier, actor, payment_payload)
+        db.add(payment)
 
 
 @router.get("", response_model=list[SupplierRead])
@@ -137,6 +232,120 @@ def update_supplier(
     _replace_supplier_children(db, actor, supplier, payload)
     db.commit()
     return _get_supplier_or_404(db, actor, supplier.id)
+
+
+@router.post("/{supplier_id}/purchases", response_model=SupplierPurchaseRead, status_code=status.HTTP_201_CREATED)
+def create_supplier_purchase(
+    supplier_id: uuid.UUID,
+    payload: SupplierPurchaseInput,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    db: Session = Depends(get_db),
+) -> SupplierPurchase:
+    supplier = _get_supplier_or_404(db, actor, supplier_id)
+    purchase = None
+    if payload.id:
+        purchase = db.scalar(
+            select(SupplierPurchase).where(
+                SupplierPurchase.supplier_id == supplier.id,
+                SupplierPurchase.tenant_id == actor.tenant_id,
+                SupplierPurchase.legacy_id == payload.id,
+            )
+        )
+
+    if not purchase:
+        purchase = SupplierPurchase()
+        db.add(purchase)
+
+    _apply_purchase_payload(purchase, supplier, actor, payload)
+    db.commit()
+    db.refresh(purchase)
+    return purchase
+
+
+@router.put("/{supplier_id}/purchases/{purchase_id}", response_model=SupplierPurchaseRead)
+def update_supplier_purchase(
+    supplier_id: uuid.UUID,
+    purchase_id: str,
+    payload: SupplierPurchaseInput,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    db: Session = Depends(get_db),
+) -> SupplierPurchase:
+    supplier = _get_supplier_or_404(db, actor, supplier_id)
+    purchase = _get_supplier_purchase_or_404(db, actor, supplier, purchase_id)
+    _apply_purchase_payload(purchase, supplier, actor, payload)
+    db.commit()
+    db.refresh(purchase)
+    return purchase
+
+
+@router.delete("/{supplier_id}/purchases/{purchase_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_supplier_purchase(
+    supplier_id: uuid.UUID,
+    purchase_id: str,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    db: Session = Depends(get_db),
+) -> None:
+    supplier = _get_supplier_or_404(db, actor, supplier_id)
+    purchase = _get_supplier_purchase_or_404(db, actor, supplier, purchase_id)
+    db.delete(purchase)
+    db.commit()
+
+
+@router.post("/{supplier_id}/payments", response_model=SupplierPaymentRead, status_code=status.HTTP_201_CREATED)
+def create_supplier_payment(
+    supplier_id: uuid.UUID,
+    payload: SupplierPaymentInput,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    db: Session = Depends(get_db),
+) -> SupplierPayment:
+    supplier = _get_supplier_or_404(db, actor, supplier_id)
+    payment = None
+    if payload.id:
+        payment = db.scalar(
+            select(SupplierPayment).where(
+                SupplierPayment.supplier_id == supplier.id,
+                SupplierPayment.tenant_id == actor.tenant_id,
+                SupplierPayment.legacy_id == payload.id,
+            )
+        )
+
+    if not payment:
+        payment = SupplierPayment()
+        db.add(payment)
+
+    _apply_payment_payload(payment, supplier, actor, payload)
+    db.commit()
+    db.refresh(payment)
+    return payment
+
+
+@router.put("/{supplier_id}/payments/{payment_id}", response_model=SupplierPaymentRead)
+def update_supplier_payment(
+    supplier_id: uuid.UUID,
+    payment_id: str,
+    payload: SupplierPaymentInput,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    db: Session = Depends(get_db),
+) -> SupplierPayment:
+    supplier = _get_supplier_or_404(db, actor, supplier_id)
+    payment = _get_supplier_payment_or_404(db, actor, supplier, payment_id)
+    _apply_payment_payload(payment, supplier, actor, payload)
+    db.commit()
+    db.refresh(payment)
+    return payment
+
+
+@router.delete("/{supplier_id}/payments/{payment_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_supplier_payment(
+    supplier_id: uuid.UUID,
+    payment_id: str,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    db: Session = Depends(get_db),
+) -> None:
+    supplier = _get_supplier_or_404(db, actor, supplier_id)
+    payment = _get_supplier_payment_or_404(db, actor, supplier, payment_id)
+    db.delete(payment)
+    db.commit()
 
 
 @router.delete("/{supplier_id}", status_code=status.HTTP_204_NO_CONTENT)

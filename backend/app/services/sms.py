@@ -1001,26 +1001,65 @@ def build_campaign_audience(
     settings: SmsSettings,
 ) -> list[CustomerAudienceMetrics]:
     scoped_branch_id = actor.branch_id if actor.branch_id and actor.role.value == "branch_admin" else filters.branch_id
+    inactive_cutoff = date.today() - timedelta(days=settings.inactive_customer_days)
 
-    stmt = select(Customer).options(
-        selectinload(Customer.orders).selectinload(Order.items),
-        selectinload(Customer.orders).selectinload(Order.payments),
-    ).where(Customer.tenant_id == actor.tenant_id)
+    order_stats_subq = (
+        select(
+            Order.customer_id.label("customer_id"),
+            func.max(Order.order_date).label("last_visit"),
+            func.count(Order.id).label("total_orders"),
+        )
+        .where(Order.tenant_id == actor.tenant_id)
+    )
+    if scoped_branch_id is not None:
+        order_stats_subq = order_stats_subq.where(Order.branch_id == scoped_branch_id)
+    order_stats_subq = order_stats_subq.group_by(Order.customer_id).subquery()
+
+    requires_orders = (
+        not filters.include_inactive
+        or filters.last_visit_from is not None
+        or filters.last_visit_to is not None
+        or (filters.total_orders_min is not None and filters.total_orders_min > 0)
+    )
+
+    stmt = (
+        select(Customer)
+        .options(
+            selectinload(Customer.orders).selectinload(Order.items),
+            selectinload(Customer.orders).selectinload(Order.payments),
+        )
+        .where(
+            Customer.tenant_id == actor.tenant_id,
+            Customer.marketing_opt_in.is_(True),
+        )
+    )
     if scoped_branch_id is not None:
         stmt = stmt.where(Customer.branch_id == scoped_branch_id)
 
+    if requires_orders:
+        stmt = stmt.join(order_stats_subq, order_stats_subq.c.customer_id == Customer.id)
+        if not filters.include_inactive:
+            stmt = stmt.where(order_stats_subq.c.last_visit >= inactive_cutoff)
+        if filters.last_visit_from is not None:
+            stmt = stmt.where(order_stats_subq.c.last_visit >= filters.last_visit_from)
+        if filters.last_visit_to is not None:
+            stmt = stmt.where(order_stats_subq.c.last_visit <= filters.last_visit_to)
+        if filters.total_orders_min is not None:
+            stmt = stmt.where(order_stats_subq.c.total_orders >= filters.total_orders_min)
+
     customers = list(db.scalars(stmt))
     metrics_list: list[CustomerAudienceMetrics] = []
-    inactive_cutoff = date.today() - timedelta(days=settings.inactive_customer_days)
 
     for customer in customers:
         normalized_phone, is_valid_phone = normalize_phone_number(customer.phone)
-        customer.phone_normalized = normalized_phone
-        customer.phone_valid = is_valid_phone
-        metrics = _summarize_customer_metrics(customer)
-
-        if not customer.marketing_opt_in or not is_valid_phone:
+        if not is_valid_phone:
             continue
+        if customer.phone_normalized != normalized_phone:
+            customer.phone_normalized = normalized_phone
+        if customer.phone_valid is not True:
+            customer.phone_valid = True
+
+        metrics = _summarize_customer_metrics(customer)
         if not filters.include_inactive and (metrics.last_visit is None or metrics.last_visit < inactive_cutoff):
             continue
         if filters.last_visit_from and (metrics.last_visit is None or metrics.last_visit < filters.last_visit_from):
@@ -1259,27 +1298,37 @@ def record_manual_order_sms(
     return log
 
 
-def _finalize_campaign_if_complete(db: Session, log: SmsLog) -> None:
-    if log.campaign_id is None:
+def _finalize_campaign_id_if_complete(db: Session, campaign_id: Any) -> None:
+    if campaign_id is None:
         return
-    campaign = db.scalar(select(SmsCampaign).where(SmsCampaign.id == log.campaign_id))
-    if campaign is None:
+    campaign = db.scalar(select(SmsCampaign).where(SmsCampaign.id == campaign_id))
+    if campaign is None or campaign.status not in {SmsCampaignStatus.RUNNING, SmsCampaignStatus.SCHEDULED}:
         return
-    remaining = int(
-        db.scalar(
-            select(func.count(SmsLog.id)).where(
-                SmsLog.campaign_id == campaign.id,
-                SmsLog.status.in_([SmsLogStatus.QUEUED, SmsLogStatus.SENDING]),
-            )
+    has_pending = db.scalar(
+        select(SmsLog.id)
+        .where(
+            SmsLog.campaign_id == campaign.id,
+            SmsLog.status.in_([SmsLogStatus.QUEUED, SmsLogStatus.SENDING]),
         )
-        or 0
+        .limit(1)
     )
-    if remaining == 0 and campaign.status in {SmsCampaignStatus.RUNNING, SmsCampaignStatus.SCHEDULED}:
+    if has_pending is None:
         campaign.status = SmsCampaignStatus.COMPLETED
         campaign.completed_at = utc_now()
 
 
-def _process_sms_log(db: Session, log: SmsLog, current_time: datetime | None = None) -> bool:
+def _finalize_campaign_if_complete(db: Session, log: SmsLog) -> None:
+    _finalize_campaign_id_if_complete(db, log.campaign_id)
+
+
+def _process_sms_log(
+    db: Session,
+    log: SmsLog,
+    current_time: datetime | None = None,
+    *,
+    settings: SmsSettings | None = None,
+    finalize_campaign: bool = True,
+) -> bool:
     if log.status != SmsLogStatus.QUEUED:
         return False
 
@@ -1287,23 +1336,24 @@ def _process_sms_log(db: Session, log: SmsLog, current_time: datetime | None = N
     if log.scheduled_at is not None and log.scheduled_at > effective_now:
         return False
 
-    settings = get_or_create_sms_settings(db, log.tenant_id)
+    effective_settings = settings or get_or_create_sms_settings(db, log.tenant_id)
     if not log.phone_normalized:
         log.status = SmsLogStatus.FAILED
         log.error_message = "Normalized phone number is missing."
-        _finalize_campaign_if_complete(db, log)
+        if finalize_campaign:
+            _finalize_campaign_if_complete(db, log)
         return True
 
     try:
         log.status = SmsLogStatus.SENDING
-        provider_message_id, _response = send_via_gateway(settings, log.phone_normalized, log.message_body)
+        provider_message_id, _response = send_via_gateway(effective_settings, log.phone_normalized, log.message_body)
         log.status = SmsLogStatus.SENT
         log.provider_message_id = provider_message_id
         log.sent_at = utc_now()
         log.actual_cost = log.estimated_cost
         log.error_message = None
     except Exception as exc:
-        retry_limit = max(0, settings.max_retries)
+        retry_limit = max(0, effective_settings.max_retries)
         next_retry_count = log.retry_count + 1
         if next_retry_count <= retry_limit:
             backoff_index = min(next_retry_count - 1, len(SMS_RETRY_BACKOFF_MINUTES) - 1)
@@ -1316,8 +1366,31 @@ def _process_sms_log(db: Session, log: SmsLog, current_time: datetime | None = N
             log.status = SmsLogStatus.FAILED
             log.error_message = str(exc)
 
-    _finalize_campaign_if_complete(db, log)
+    if finalize_campaign:
+        _finalize_campaign_if_complete(db, log)
     return True
+
+
+def _process_sms_logs_batch(db: Session, logs: list[SmsLog], current_time: datetime) -> int:
+    settings_cache: dict[Any, SmsSettings] = {}
+    touched_campaigns: set[Any] = set()
+    processed = 0
+
+    for log in logs:
+        tenant_settings = settings_cache.get(log.tenant_id)
+        if tenant_settings is None:
+            tenant_settings = get_or_create_sms_settings(db, log.tenant_id)
+            settings_cache[log.tenant_id] = tenant_settings
+        if _process_sms_log(db, log, current_time, settings=tenant_settings, finalize_campaign=False):
+            processed += 1
+            if log.campaign_id is not None:
+                touched_campaigns.add(log.campaign_id)
+
+    for campaign_id in touched_campaigns:
+        _finalize_campaign_id_if_complete(db, campaign_id)
+
+    db.flush()
+    return processed
 
 
 def dispatch_sms_logs_now(db: Session, log_ids: list[Any]) -> int:
@@ -1335,12 +1408,7 @@ def dispatch_sms_logs_now(db: Session, log_ids: list[Any]) -> int:
         .order_by(SmsLog.scheduled_at.asc(), SmsLog.created_at.asc())
     )
     logs = list(db.scalars(stmt))
-    processed = 0
-    for log in logs:
-        if _process_sms_log(db, log, current_time):
-            processed += 1
-    db.flush()
-    return processed
+    return _process_sms_logs_batch(db, logs, current_time)
 
 
 def process_sms_queue(db: Session, batch_size: int = 50) -> int:
@@ -1355,18 +1423,12 @@ def process_sms_queue(db: Session, batch_size: int = 50) -> int:
         .limit(batch_size)
     )
     logs = list(db.scalars(stmt))
-    processed = 0
-
-    for log in logs:
-        if _process_sms_log(db, log, current_time):
-            processed += 1
-
-    db.flush()
-    return processed
+    return _process_sms_logs_batch(db, logs, current_time)
 
 
 def queue_due_reminders(db: Session, tenant_id=None, branch_id=None, reference_date: date | None = None) -> int:
     target_date = reference_date or date.today()
+    settings_cache: dict[Any, SmsSettings] = {}
     stmt = (
         select(Order)
         .options(selectinload(Order.customer), selectinload(Order.items), selectinload(Order.payments), selectinload(Order.branch_rel))
@@ -1376,17 +1438,37 @@ def queue_due_reminders(db: Session, tenant_id=None, branch_id=None, reference_d
         )
     )
     if tenant_id is not None:
-        stmt = stmt.where(Order.tenant_id == tenant_id)
+        settings = get_or_create_sms_settings(db, tenant_id)
+        settings_cache[tenant_id] = settings
+        stmt = stmt.where(
+            Order.tenant_id == tenant_id,
+            Order.due_date <= target_date - timedelta(days=settings.due_reminder_delay_days),
+        )
+    else:
+        stmt = stmt.where(Order.due_date <= target_date)
     if branch_id is not None:
         stmt = stmt.where(Order.branch_id == branch_id)
 
     orders = list(db.scalars(stmt))
+    if not orders:
+        return 0
+
+    candidate_keys = {f"due_reminder:{order.id}:{target_date.isoformat()}": order for order in orders}
+    existing_keys = set(
+        db.scalars(
+            select(SmsLog.dedupe_key).where(SmsLog.dedupe_key.in_(list(candidate_keys.keys())))
+        )
+    )
+
     queued = 0
-    for order in orders:
-        if order.customer is None or order.due_date is None:
+    for dedupe_key, order in candidate_keys.items():
+        if dedupe_key in existing_keys or order.customer is None or order.due_date is None:
             continue
-        settings = get_or_create_sms_settings(db, order.tenant_id)
-        if order.due_date + timedelta(days=settings.due_reminder_delay_days) > target_date:
+        tenant_settings = settings_cache.get(order.tenant_id)
+        if tenant_settings is None:
+            tenant_settings = get_or_create_sms_settings(db, order.tenant_id)
+            settings_cache[order.tenant_id] = tenant_settings
+        if order.due_date + timedelta(days=tenant_settings.due_reminder_delay_days) > target_date:
             continue
         log = queue_due_reminder_sms(
             db,

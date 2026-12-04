@@ -3,8 +3,8 @@ import { AppContext } from '../context/AppContext';
 import { Page } from '../types';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, Legend } from 'recharts';
 import { Lock, Download, Calendar, Filter, X, Receipt, ShoppingBag, History, Search, ArrowUpRight, Loader2, Ban, Scale, Coins, HelpCircle, Info, BarChart2, Phone, Tag, AlertCircle, Edit, Eye } from 'lucide-react';
-import { jsPDF } from 'jspdf';
 import { downloadDataUri } from '../utils/downloads';
+import { loadJsPDF } from '../utils/pdfLoaders';
 
 const COLORS = ['#2563eb', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6'];
 
@@ -82,6 +82,7 @@ const Reports: React.FC<ReportsProps> = ({ navigate }) => {
     setIsGenerating(true);
 
     try {
+      const jsPDF = await loadJsPDF();
       const pdf = new jsPDF('p', 'mm', 'a4');
       const pageWidth = pdf.internal.pageSize.getWidth();
       const margin = 15;

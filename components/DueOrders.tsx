@@ -2,10 +2,10 @@ import React, { useState, useContext, useMemo, useRef } from 'react';
 import { AppContext } from '../context/AppContext';
 import { Order, Page } from '../types';
 import { Phone, Edit, DollarSign, X, Search, Filter, Printer, Download, Loader2, Eye, MessageSquare, Send } from 'lucide-react';
-import { jsPDF } from 'jspdf';
 import { sendCloudOrderSms, sendCloudDueOrdersSms, addCloudPayment } from '../utils/cloudApi';
 import { downloadDataUri } from '../utils/downloads';
 import { calculateOrderTotals } from '../utils/orderUtils';
+import { loadJsPDF } from '../utils/pdfLoaders';
 
 const OWNER_CONTACT_PHONE = '077 777 0811';
 const OWNER_CONTACT_INDENT = '                             ';
@@ -639,6 +639,7 @@ const DueOrders: React.FC<DueOrdersProps> = ({ navigate }) => {
     if (isGeneratingPDF) return;
     setIsGeneratingPDF(true);
     try {
+      const jsPDF = await loadJsPDF();
       const pdf = new jsPDF('p', 'mm', 'a4');
       const pageWidth = pdf.internal.pageSize.getWidth();
       const margin = 12;

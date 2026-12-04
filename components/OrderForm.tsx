@@ -1057,7 +1057,7 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
                   </div>
 
                   <div className="min-w-[180px] flex-1">
-                    <label className="mb-1 block text-xs font-medium text-gray-500">Sub-name</label>
+                    <label className="mb-1 block text-xs font-medium text-gray-500">Member / wearer</label>
                     <input
                       type="text"
                       name="subName"
@@ -1453,15 +1453,18 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
                       {m}
                     </button>
                   ))}
+                  <label className="flex items-center gap-2 text-xs font-bold text-slate-500">
+                    Paid by
                   <select
                     value={newPayment.subName}
                     onChange={e => setNewPayment({ ...newPayment, subName: e.target.value })}
                     className="min-w-[180px] bg-white border-2 border-slate-200 rounded-lg px-3 py-2 text-xs font-bold text-slate-700 focus:border-blue-500 focus:outline-none"
-                    aria-label="Sub-name for this payment"
+                    aria-label="Person who paid"
                   >
-                    <option value="">No sub-name</option>
+                    <option value="">Payer not specified</option>
                     {orderSubNames.map((name) => <option key={name} value={name}>{name}</option>)}
                   </select>
+                  </label>
                 </div>
               </div>
             </div>

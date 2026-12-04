@@ -8,24 +8,20 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from backend.app.database import get_db
-from backend.app.dependencies import AuthenticatedActor, apply_branch_scope, ensure_branch_in_tenant, get_current_actor, resolve_branch_scope
+from backend.app.dependencies import (
+    AuthenticatedActor,
+    apply_branch_scope,
+    ensure_branch_in_tenant,
+    get_current_actor,
+    has_production_access,
+    resolve_branch_scope,
+)
 from backend.app.models import Branch, Customer, MeasurementSet, Order
 from backend.app.schemas import CustomerCreate, CustomerRead, MeasurementSetRead
 from backend.app.services.sms import normalize_phone_number
 
 
 router = APIRouter(prefix="/customers", tags=["customers"])
-
-
-def _has_production_access(db: Session, actor: AuthenticatedActor) -> bool:
-    if actor.is_master_admin:
-        return True
-    if actor.branch_id is None:
-        return False
-    branch = db.scalar(select(Branch).where(Branch.id == actor.branch_id, Branch.tenant_id == actor.tenant_id))
-    if not branch:
-        return False
-    return bool(branch.is_production_hub)
 
 
 @router.get("", response_model=list[CustomerRead])
@@ -37,7 +33,7 @@ def list_customers(
     db: Session = Depends(get_db),
 ) -> list[Customer]:
     stmt = select(Customer).order_by(Customer.name.asc())
-    if _has_production_access(db, actor):
+    if has_production_access(db, actor):
         stmt = stmt.where(Customer.tenant_id == actor.tenant_id)
         if branch_id is not None:
             stmt = stmt.where(Customer.branch_id == branch_id)

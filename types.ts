@@ -184,6 +184,7 @@ export interface Payment {
   serverId?: string;
   // Added branchId for tracking payment source branch
   branchId?: string;
+  collectionId?: string;
   // Added collectorId to track the user who collected the payment
   collectorId?: string;
   amount: number;
@@ -191,6 +192,25 @@ export interface Payment {
   method?: 'Cash' | 'Card' | 'Bank Transfer' | 'Cheque';
   subName?: string;
   note?: string;
+}
+
+export interface OrderCollectionItem {
+  orderItemId: string;
+  dressType: string;
+  subName?: string;
+  quantity: number;
+}
+
+export interface OrderCollection {
+  id: string;
+  orderId: string;
+  collectedAt: string;
+  receivedBy: string;
+  note?: string;
+  recordedByUserId?: string;
+  recordedByUsername?: string;
+  items: OrderCollectionItem[];
+  payments: Payment[];
 }
 
 export interface Order {

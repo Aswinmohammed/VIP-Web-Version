@@ -1,16 +1,22 @@
 from __future__ import annotations
 
 import uuid
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
-from sqlalchemy import or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from backend.app.database import SessionLocal, get_db
-from backend.app.dependencies import AuthenticatedActor, get_current_actor, require_master_admin, resolve_branch_scope
+from backend.app.dependencies import (
+    AuthenticatedActor,
+    get_current_actor,
+    has_production_access,
+    require_master_admin,
+    resolve_branch_scope,
+)
 from backend.app.models import Branch, Order, SmsCampaign, SmsCampaignStatus, SmsLog, SmsLogStatus, SmsSettings, SmsTemplate
 from backend.app.schemas import (
     SmsAnalyticsRead,
@@ -51,15 +57,6 @@ from backend.app.services.sms import (
 
 
 router = APIRouter(prefix="/sms", tags=["sms"])
-
-
-def _has_production_access(db: Session, actor: AuthenticatedActor) -> bool:
-    if actor.role.value == "master_admin":
-        return True
-    if not actor.branch_id:
-        return False
-    branch = db.scalar(select(Branch).where(Branch.id == actor.branch_id, Branch.tenant_id == actor.tenant_id))
-    return bool(branch and branch.is_production_hub)
 
 
 def _campaign_scope_stmt(actor: AuthenticatedActor):
@@ -128,7 +125,7 @@ def _get_sms_order_or_404(actor: AuthenticatedActor, db: Session, order_id: str 
             filter_cond,
         )
     )
-    if actor.branch_id and actor.role.value == "branch_admin" and not _has_production_access(db, actor):
+    if actor.branch_id and actor.role.value == "branch_admin" and not has_production_access(db, actor):
         stmt = stmt.where(Order.branch_id == actor.branch_id)
 
     order = db.scalar(stmt)
@@ -310,7 +307,7 @@ def send_packed_order_messages(
             or_(*query_filters),
         )
     )
-    if actor.branch_id and actor.role.value == "branch_admin" and not _has_production_access(db, actor):
+    if actor.branch_id and actor.role.value == "branch_admin" and not has_production_access(db, actor):
         stmt = stmt.where(Order.branch_id == actor.branch_id)
 
     orders_lookup: dict[str, Order] = {}
@@ -435,7 +432,7 @@ def send_due_order_messages(
             or_(*query_filters),
         )
     )
-    if actor.branch_id and actor.role.value == "branch_admin" and not _has_production_access(db, actor):
+    if actor.branch_id and actor.role.value == "branch_admin" and not has_production_access(db, actor):
         stmt = stmt.where(Order.branch_id == actor.branch_id)
 
     orders_lookup: dict[str, Order] = {}
@@ -538,32 +535,44 @@ def get_sms_analytics(
     actor: AuthenticatedActor = Depends(require_master_admin),
     db: Session = Depends(get_db),
 ) -> SmsAnalyticsRead:
-    logs = list(db.scalars(_log_scope_stmt(actor)))
-    today = date.today()
-    month_start = today.replace(day=1)
+    local_now = datetime.now().astimezone()
+    local_tz = local_now.tzinfo or timezone.utc
+    today = local_now.date()
+    today_start_utc = datetime.combine(today, time.min, tzinfo=local_tz).astimezone(timezone.utc)
+    tomorrow_start_utc = today_start_utc + timedelta(days=1)
+    month_start_utc = datetime.combine(today.replace(day=1), time.min, tzinfo=local_tz).astimezone(timezone.utc)
 
-    def _is_same_day(log: SmsLog) -> bool:
-        return log.created_at.astimezone().date() == today
+    is_today = and_(SmsLog.created_at >= today_start_utc, SmsLog.created_at < tomorrow_start_utc)
+    is_this_month = SmsLog.created_at >= month_start_utc
+    is_sent_or_delivered = SmsLog.status.in_([SmsLogStatus.SENT, SmsLogStatus.DELIVERED])
 
-    def _is_this_month(log: SmsLog) -> bool:
-        return log.created_at.astimezone().date() >= month_start
+    stmt = select(
+        func.count(case((SmsLog.status == SmsLogStatus.QUEUED, 1))).label("queued_count"),
+        func.count(case((and_(is_today, is_sent_or_delivered), 1))).label("sent_today"),
+        func.count(case((and_(is_today, SmsLog.status == SmsLogStatus.FAILED), 1))).label("failed_today"),
+        func.count(case((and_(is_today, SmsLog.status == SmsLogStatus.DELIVERED), 1))).label("delivered_today"),
+        func.count(case((and_(is_this_month, is_sent_or_delivered), 1))).label("sent_this_month"),
+        func.coalesce(
+            func.sum(case((is_today, func.coalesce(SmsLog.estimated_cost, 0)), else_=0)),
+            0,
+        ).label("estimated_cost_today"),
+        func.coalesce(
+            func.sum(case((is_this_month, func.coalesce(SmsLog.estimated_cost, 0)), else_=0)),
+            0,
+        ).label("estimated_cost_this_month"),
+    ).where(SmsLog.tenant_id == actor.tenant_id)
+    if actor.branch_id and actor.role.value == "branch_admin":
+        stmt = stmt.where(SmsLog.branch_id == actor.branch_id)
 
-    queued_count = sum(1 for log in logs if log.status == SmsLogStatus.QUEUED)
-    sent_today = sum(1 for log in logs if _is_same_day(log) and log.status in {SmsLogStatus.SENT, SmsLogStatus.DELIVERED})
-    failed_today = sum(1 for log in logs if _is_same_day(log) and log.status == SmsLogStatus.FAILED)
-    delivered_today = sum(1 for log in logs if _is_same_day(log) and log.status == SmsLogStatus.DELIVERED)
-    sent_this_month = sum(1 for log in logs if _is_this_month(log) and log.status in {SmsLogStatus.SENT, SmsLogStatus.DELIVERED})
-    estimated_cost_today = sum((Decimal(log.estimated_cost or 0) for log in logs if _is_same_day(log)), start=Decimal("0.00"))
-    estimated_cost_this_month = sum((Decimal(log.estimated_cost or 0) for log in logs if _is_this_month(log)), start=Decimal("0.00"))
-
+    row = db.execute(stmt).one()
     return SmsAnalyticsRead(
-        queued_count=queued_count,
-        sent_today=sent_today,
-        failed_today=failed_today,
-        delivered_today=delivered_today,
-        sent_this_month=sent_this_month,
-        estimated_cost_today=estimated_cost_today.quantize(Decimal("0.01")),
-        estimated_cost_this_month=estimated_cost_this_month.quantize(Decimal("0.01")),
+        queued_count=int(row.queued_count or 0),
+        sent_today=int(row.sent_today or 0),
+        failed_today=int(row.failed_today or 0),
+        delivered_today=int(row.delivered_today or 0),
+        sent_this_month=int(row.sent_this_month or 0),
+        estimated_cost_today=Decimal(row.estimated_cost_today or 0).quantize(Decimal("0.01")),
+        estimated_cost_this_month=Decimal(row.estimated_cost_this_month or 0).quantize(Decimal("0.01")),
     )
 
 

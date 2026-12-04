@@ -4,10 +4,10 @@ import { Supplier, SupplierPurchase, SupplierPayment, SupplierCheque } from '../
 import {
     PlusCircle, Search, User, Phone, DollarSign, Calendar, Printer, Trash2, ArrowLeft, X,
     Truck, Banknote, Landmark, Eye, Edit, Loader2, Filter, Check, CheckCircle2, Clock, CreditCard,
-    FileText, CheckSquare, AlertCircle
+    FileText, CheckSquare, AlertCircle, Download
 } from 'lucide-react';
 import AdminFilterBar from './AdminFilterBar';
-import { downloadDataUri } from '../utils/downloads';
+import { downloadBlobFile } from '../utils/downloads';
 import {
     fetchCloudSupplierCheques,
     createCloudSupplierCheque,
@@ -24,10 +24,17 @@ const SupplierManagement: React.FC = () => {
 
     // Modals
     const [isAddModalOpen, setIsAddModalOpen] = useState(false);
-    const [newSupplier, setNewSupplier] = useState({ name: '', phone: '' });
+    const [newSupplier, setNewSupplier] = useState({ name: '', phone: '', branchId: '' });
+    const [isSavingSupplier, setIsSavingSupplier] = useState(false);
+    const [supplierModalError, setSupplierModalError] = useState<string | null>(null);
 
     const [editingPurchaseId, setEditingPurchaseId] = useState<string | null>(null);
     const [editingPaymentId, setEditingPaymentId] = useState<string | null>(null);
+    const [isSavingPurchase, setIsSavingPurchase] = useState(false);
+    const [isSavingPayment, setIsSavingPayment] = useState(false);
+    const [deletingPurchaseId, setDeletingPurchaseId] = useState<string | null>(null);
+    const [deletingPaymentId, setDeletingPaymentId] = useState<string | null>(null);
+    const [ledgerError, setLedgerError] = useState<string | null>(null);
 
     // Entry state
     const [purchaseEntry, setPurchaseEntry] = useState({
@@ -111,7 +118,27 @@ const SupplierManagement: React.FC = () => {
     }, [loadCheques, context?.accessToken]);
 
     if (!context) return <div>Loading...</div>;
-    const { suppliers, setSuppliers, isAllBranchesScope, getBranchName } = context;
+    const {
+        suppliers,
+        saveSupplierRecord,
+        deleteSupplierRecord,
+        saveSupplierPurchase,
+        deleteSupplierPurchase,
+        saveSupplierPayment,
+        deleteSupplierPayment,
+        isAllBranchesScope,
+        getBranchName,
+        activeBranchId,
+        currentUser,
+        branches,
+    } = context;
+
+    const createClientId = (prefix: string) => {
+        if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+            return `${prefix}-${crypto.randomUUID()}`;
+        }
+        return `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+    };
 
     const calculateTotalPurchases = (purchases: SupplierPurchase[] = []) => purchases.reduce((sum, p) => sum + p.amount, 0);
     const calculateTotalPaid = (payments: SupplierPayment[] = []) => payments.reduce((sum, p) => sum + p.amount, 0);
@@ -327,60 +354,100 @@ const SupplierManagement: React.FC = () => {
     };
 
     // Actions
-    const handleAddSupplier = () => {
-        if (!newSupplier.name || !newSupplier.phone) return;
+    const resolveSupplierBranchId = () => {
+        if (newSupplier.branchId) return newSupplier.branchId;
+        if (activeBranchId && activeBranchId !== 'all') return activeBranchId;
+        if (currentUser?.branchId) return currentUser.branchId;
+        return branches[0]?.id || '';
+    };
+
+    const handleOpenAddSupplierModal = () => {
+        setSupplierModalError(null);
+        setNewSupplier({
+            name: '',
+            phone: '',
+            branchId: activeBranchId && activeBranchId !== 'all' ? activeBranchId : (currentUser?.branchId || branches[0]?.id || ''),
+        });
+        setIsAddModalOpen(true);
+    };
+
+    const handleAddSupplier = async () => {
+        const trimmedName = newSupplier.name.trim();
+        const trimmedPhone = newSupplier.phone.trim();
+        if (!trimmedName || !trimmedPhone) {
+            setSupplierModalError('Supplier name and phone number are required.');
+            return;
+        }
+        const branchId = resolveSupplierBranchId();
+        if (!branchId) {
+            setSupplierModalError('Please select a branch before adding a supplier.');
+            return;
+        }
+
         const supplier: Supplier = {
-            id: `SUP${Date.now()}`,
-            branchId: 'BR001',
-            name: newSupplier.name,
-            phone: newSupplier.phone,
+            id: createClientId('SUP'),
+            branchId,
+            name: trimmedName,
+            phone: trimmedPhone,
             purchases: [],
             payments: [],
             joinedDate: new Date().toISOString().split('T')[0]
         };
-        setSuppliers([...suppliers, supplier]);
-        setNewSupplier({ name: '', phone: '' });
-        setIsAddModalOpen(false);
+
+        setIsSavingSupplier(true);
+        setSupplierModalError(null);
+        try {
+            await saveSupplierRecord(supplier);
+            setNewSupplier({ name: '', phone: '', branchId: '' });
+            setIsAddModalOpen(false);
+        } catch (error) {
+            console.error('Failed to add supplier:', error);
+            setSupplierModalError(error instanceof Error ? error.message : 'Failed to save supplier.');
+        } finally {
+            setIsSavingSupplier(false);
+        }
     };
 
-    const handleAddPurchase = () => {
-        if (!selectedSupplier || !purchaseEntry.description || !purchaseEntry.amount) return;
+    const handleAddPurchase = async () => {
+        if (!selectedSupplier || isSavingPurchase) return;
+        const description = purchaseEntry.description.trim();
         const amount = parseFloat(purchaseEntry.amount);
         const quantity = parseFloat(purchaseEntry.quantity) || 0;
         const unitPrice = parseFloat(purchaseEntry.unitPrice) || 0;
-        if (isNaN(amount) || amount <= 0) return;
-
-        let updatedPurchases;
-        if (editingPurchaseId) {
-            updatedPurchases = selectedSupplier.purchases.map(p => 
-                p.id === editingPurchaseId 
-                ? { ...p, description: purchaseEntry.description, amount, quantity, unitPrice, date: purchaseEntry.date } 
-                : p
-            );
-            setEditingPurchaseId(null);
-        } else {
-            const purchase: SupplierPurchase = {
-                id: `PUR${Date.now()}`,
-                description: purchaseEntry.description,
-                quantity: quantity > 0 ? quantity : undefined,
-                unitPrice: unitPrice > 0 ? unitPrice : undefined,
-                amount: amount,
-                date: purchaseEntry.date,
-                timestamp: new Date().toLocaleString()
-            };
-            updatedPurchases = [purchase, ...selectedSupplier.purchases];
+        if (!description || !purchaseEntry.date || isNaN(amount) || amount <= 0) {
+            setLedgerError('Please enter a valid purchase description, date, and amount.');
+            return;
         }
 
-        const updatedSupplier = {
-            ...selectedSupplier,
-            purchases: updatedPurchases
+        const existingPurchase = editingPurchaseId
+            ? selectedSupplier.purchases.find(p => p.id === editingPurchaseId)
+            : undefined;
+        const purchase: SupplierPurchase = {
+            id: editingPurchaseId || createClientId('PUR'),
+            description,
+            quantity: quantity > 0 ? quantity : undefined,
+            unitPrice: unitPrice > 0 ? unitPrice : undefined,
+            amount,
+            date: purchaseEntry.date,
+            timestamp: existingPurchase?.timestamp || new Date().toISOString(),
         };
 
-        setSuppliers(suppliers.map(s => s.id === selectedSupplier.id ? updatedSupplier : s));
-        setPurchaseEntry({ description: '', quantity: '', unitPrice: '', amount: '', date: new Date().toISOString().split('T')[0] });
+        setIsSavingPurchase(true);
+        setLedgerError(null);
+        try {
+            await saveSupplierPurchase(selectedSupplier.id, purchase);
+            setEditingPurchaseId(null);
+            setPurchaseEntry({ description: '', quantity: '', unitPrice: '', amount: '', date: new Date().toISOString().split('T')[0] });
+        } catch (error) {
+            console.error('Failed to save supplier purchase:', error);
+            setLedgerError(error instanceof Error ? error.message : 'Failed to save supplier purchase.');
+        } finally {
+            setIsSavingPurchase(false);
+        }
     };
 
     const startEditPurchase = (purchase: SupplierPurchase) => {
+        setLedgerError(null);
         setEditingPurchaseId(purchase.id);
         setPurchaseEntry({
             description: purchase.description,
@@ -392,41 +459,42 @@ const SupplierManagement: React.FC = () => {
         window.scrollTo({ top: 0, behavior: 'smooth' });
     };
 
-    const handleAddPayment = () => {
-        if (!selectedSupplier || !paymentEntry.amount) return;
+    const handleAddPayment = async () => {
+        if (!selectedSupplier || isSavingPayment) return;
         const amount = parseFloat(paymentEntry.amount);
-        if (isNaN(amount) || amount <= 0) return;
-
-        let updatedPayments;
-        if (editingPaymentId) {
-            updatedPayments = selectedSupplier.payments.map(p => 
-                p.id === editingPaymentId 
-                ? { ...p, amount, date: paymentEntry.date, method: paymentEntry.method, note: paymentEntry.note } 
-                : p
-            );
-            setEditingPaymentId(null);
-        } else {
-            const payment: SupplierPayment = {
-                id: `SPAY${Date.now()}`,
-                amount: amount,
-                date: paymentEntry.date,
-                method: paymentEntry.method,
-                timestamp: new Date().toLocaleString(),
-                note: paymentEntry.note
-            };
-            updatedPayments = [payment, ...selectedSupplier.payments];
+        if (!paymentEntry.date || isNaN(amount) || amount <= 0) {
+            setLedgerError('Please enter a valid payment date and amount.');
+            return;
         }
 
-        const updatedSupplier = {
-            ...selectedSupplier,
-            payments: updatedPayments
+        const existingPayment = editingPaymentId
+            ? selectedSupplier.payments.find(p => p.id === editingPaymentId)
+            : undefined;
+        const payment: SupplierPayment = {
+            id: editingPaymentId || createClientId('SPAY'),
+            amount,
+            date: paymentEntry.date,
+            method: paymentEntry.method,
+            timestamp: existingPayment?.timestamp || new Date().toISOString(),
+            note: paymentEntry.note.trim() || undefined,
         };
 
-        setSuppliers(suppliers.map(s => s.id === selectedSupplier.id ? updatedSupplier : s));
-        setPaymentEntry({ amount: '', date: new Date().toISOString().split('T')[0], method: 'Money', note: '' });
+        setIsSavingPayment(true);
+        setLedgerError(null);
+        try {
+            await saveSupplierPayment(selectedSupplier.id, payment);
+            setEditingPaymentId(null);
+            setPaymentEntry({ amount: '', date: new Date().toISOString().split('T')[0], method: 'Money', note: '' });
+        } catch (error) {
+            console.error('Failed to save supplier payment:', error);
+            setLedgerError(error instanceof Error ? error.message : 'Failed to save supplier payment.');
+        } finally {
+            setIsSavingPayment(false);
+        }
     };
 
     const startEditPayment = (payment: SupplierPayment) => {
+        setLedgerError(null);
         setEditingPaymentId(payment.id);
         setPaymentEntry({
             amount: payment.amount.toString(),
@@ -437,39 +505,329 @@ const SupplierManagement: React.FC = () => {
         window.scrollTo({ top: 0, behavior: 'smooth' });
     };
 
-    const handleDeletePurchase = (purchaseId: string) => {
-        if (!selectedSupplier) return;
-        const updatedPurchases = selectedSupplier.purchases.filter(p => p.id !== purchaseId);
-        setSuppliers(suppliers.map(s => s.id === selectedSupplier.id ? { ...selectedSupplier, purchases: updatedPurchases } : s));
+    const handleDeletePurchase = async (purchaseId: string) => {
+        if (!selectedSupplier || deletingPurchaseId) return;
+        setDeletingPurchaseId(purchaseId);
+        setLedgerError(null);
+        try {
+            await deleteSupplierPurchase(selectedSupplier.id, purchaseId);
+            if (editingPurchaseId === purchaseId) {
+                setEditingPurchaseId(null);
+                setPurchaseEntry({ description: '', quantity: '', unitPrice: '', amount: '', date: new Date().toISOString().split('T')[0] });
+            }
+        } catch (error) {
+            console.error('Failed to delete supplier purchase:', error);
+            setLedgerError(error instanceof Error ? error.message : 'Failed to delete supplier purchase.');
+        } finally {
+            setDeletingPurchaseId(null);
+        }
     };
 
-    const handleDeletePayment = (paymentId: string) => {
-        if (!selectedSupplier) return;
-        const updatedPayments = selectedSupplier.payments.filter(p => p.id !== paymentId);
-        setSuppliers(suppliers.map(s => s.id === selectedSupplier.id ? { ...selectedSupplier, payments: updatedPayments } : s));
+    const handleDeletePayment = async (paymentId: string) => {
+        if (!selectedSupplier || deletingPaymentId) return;
+        setDeletingPaymentId(paymentId);
+        setLedgerError(null);
+        try {
+            await deleteSupplierPayment(selectedSupplier.id, paymentId);
+            if (editingPaymentId === paymentId) {
+                setEditingPaymentId(null);
+                setPaymentEntry({ amount: '', date: new Date().toISOString().split('T')[0], method: 'Money', note: '' });
+            }
+        } catch (error) {
+            console.error('Failed to delete supplier payment:', error);
+            setLedgerError(error instanceof Error ? error.message : 'Failed to delete supplier payment.');
+        } finally {
+            setDeletingPaymentId(null);
+        }
     };
 
-    const handleDeleteSupplier = (supplierId: string) => {
+    const handleDeleteSupplier = async (supplierId: string) => {
         if (window.confirm('Are you sure you want to delete this supplier and all their transactions?')) {
-            setSuppliers(suppliers.filter(s => s.id !== supplierId));
-            if (selectedSupplierId === supplierId) {
-                setView('list');
-                setSelectedSupplierId(null);
+            try {
+                await deleteSupplierRecord(supplierId);
+                if (selectedSupplierId === supplierId) {
+                    setView('list');
+                    setSelectedSupplierId(null);
+                }
+            } catch (error) {
+                console.error('Failed to delete supplier:', error);
+                window.alert(error instanceof Error ? error.message : 'Failed to delete supplier.');
             }
         }
     };
 
     const handleDownloadStatement = async () => {
-        if (!selectedSupplier) return;
+        if (!selectedSupplier || isGenerating) return;
         setIsGenerating(true);
+        setLedgerError(null);
         try {
-            const { default: jsPDF } = await import('jspdf');
-            const doc = new jsPDF();
-            doc.text(`Supplier Statement: ${selectedSupplier.name}`, 10, 10);
-            const uri = doc.output('datauristring');
-            downloadDataUri(uri, `Supplier_${selectedSupplier.name}.pdf`);
+            const { jsPDF } = await import('jspdf');
+            const doc = new jsPDF('p', 'mm', 'a4');
+            const pageWidth = doc.internal.pageSize.getWidth();
+            const pageHeight = doc.internal.pageSize.getHeight();
+            const margin = 15;
+            const contentWidth = pageWidth - margin * 2;
+            let y = 18;
+
+            const ensureSpace = (needed = 10) => {
+                if (y + needed > pageHeight - 16) {
+                    doc.addPage();
+                    y = 18;
+                }
+            };
+
+            const formatMoney = (value: number) =>
+                `Rs. ${value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+            const filteredPurchases = selectedSupplier.purchases
+                .filter(p => (!dateFilter.from || p.date >= dateFilter.from) && (!dateFilter.to || p.date <= dateFilter.to))
+                .sort((a, b) => b.date.localeCompare(a.date) || (b.timestamp || '').localeCompare(a.timestamp || ''));
+
+            const filteredPayments = selectedSupplier.payments
+                .filter(p => (!dateFilter.from || p.date >= dateFilter.from) && (!dateFilter.to || p.date <= dateFilter.to))
+                .sort((a, b) => b.date.localeCompare(a.date) || (b.timestamp || '').localeCompare(a.timestamp || ''));
+
+            const clearedCheques = cheques
+                .filter(cheque => cheque.status === 'paid'
+                    && chequeBelongsToSupplier(cheque, selectedSupplier)
+                    && (!dateFilter.from || cheque.chequeDate >= dateFilter.from)
+                    && (!dateFilter.to || cheque.chequeDate <= dateFilter.to))
+                .sort((a, b) => b.chequeDate.localeCompare(a.chequeDate));
+
+            const totalPurchases = calculateTotalPurchases(filteredPurchases);
+            const totalDirectPaid = calculateTotalPaid(filteredPayments);
+            const totalClearedCheques = clearedCheques.reduce((sum, c) => sum + c.amount, 0);
+            const totalPaid = totalDirectPaid + totalClearedCheques;
+            const balanceDue = totalPurchases - totalPaid;
+
+            // Header
+            doc.setFontSize(17);
+            doc.setFont('helvetica', 'bold');
+            doc.setTextColor(15, 23, 42);
+            doc.text('VIP TAILORS & FASHION (PVT) LTD', pageWidth / 2, y, { align: 'center' });
+            y += 6;
+
+            doc.setFontSize(11);
+            doc.setTextColor(79, 70, 229);
+            doc.text('SUPPLIER ACCOUNT STATEMENT', pageWidth / 2, y, { align: 'center' });
+            y += 8;
+
+            doc.setDrawColor(203, 213, 225);
+            doc.line(margin, y, pageWidth - margin, y);
+            y += 7;
+
+            // Supplier metadata
+            doc.setFontSize(11);
+            doc.setFont('helvetica', 'bold');
+            doc.setTextColor(15, 23, 42);
+            doc.text(`Supplier: ${selectedSupplier.name}`, margin, y);
+            doc.setFontSize(9.5);
+            doc.setFont('helvetica', 'normal');
+            doc.setTextColor(71, 85, 105);
+            doc.text(`Generated: ${new Date().toISOString().split('T')[0]}`, pageWidth - margin, y, { align: 'right' });
+            y += 5.5;
+
+            doc.text(`Phone: ${selectedSupplier.phone || '-'}`, margin, y);
+            const periodLabel = dateFilter.from || dateFilter.to
+                ? `${dateFilter.from || 'Start'} to ${dateFilter.to || 'Present'}`
+                : 'All Time';
+            doc.text(`Period: ${periodLabel}`, pageWidth - margin, y, { align: 'right' });
+            y += 5.5;
+
+            doc.text(`Branch: ${getBranchName(selectedSupplier.branchId)}`, margin, y);
+            y += 8;
+
+            // Summary Box
+            doc.setFillColor(248, 250, 252);
+            doc.setDrawColor(226, 232, 240);
+            doc.roundedRect(margin, y, contentWidth, 22, 2, 2, 'FD');
+
+            const colW = contentWidth / 3;
+            doc.setFontSize(8);
+            doc.setFont('helvetica', 'bold');
+            doc.setTextColor(100, 116, 139);
+            doc.text('TOTAL PURCHASES', margin + 5, y + 6.5);
+            doc.text('TOTAL PAID', margin + colW + 5, y + 6.5);
+            doc.text('BALANCE DUE', margin + colW * 2 + 5, y + 6.5);
+
+            doc.setFontSize(11.5);
+            doc.setTextColor(15, 23, 42);
+            doc.text(formatMoney(totalPurchases), margin + 5, y + 14.5);
+            doc.setTextColor(5, 150, 105);
+            doc.text(formatMoney(totalPaid), margin + colW + 5, y + 14.5);
+            doc.setTextColor(balanceDue > 0 ? 220 : 15, balanceDue > 0 ? 38 : 23, balanceDue > 0 ? 38 : 42);
+            doc.text(formatMoney(balanceDue), margin + colW * 2 + 5, y + 14.5);
+            y += 30;
+
+            // Purchase History Table
+            ensureSpace(22);
+            doc.setFontSize(11);
+            doc.setFont('helvetica', 'bold');
+            doc.setTextColor(15, 23, 42);
+            doc.text(`PURCHASE HISTORY (${filteredPurchases.length})`, margin, y);
+            y += 5;
+
+            doc.setFillColor(241, 245, 249);
+            doc.rect(margin, y, contentWidth, 7, 'F');
+            doc.setFontSize(8.5);
+            doc.setTextColor(71, 85, 105);
+            doc.text('Date', margin + 2, y + 4.8);
+            doc.text('Description', margin + 28, y + 4.8);
+            doc.text('Qty x Rate', margin + 118, y + 4.8);
+            doc.text('Amount', pageWidth - margin - 2, y + 4.8, { align: 'right' });
+            y += 10;
+
+            doc.setFont('helvetica', 'normal');
+            doc.setTextColor(30, 41, 59);
+            if (filteredPurchases.length === 0) {
+                doc.setFont('helvetica', 'italic');
+                doc.setTextColor(148, 163, 184);
+                doc.text('No purchase records in this period.', margin + 2, y);
+                y += 7;
+            } else {
+                filteredPurchases.forEach(p => {
+                    const descLines = doc.splitTextToSize(p.description || '-', 84) as string[];
+                    const rowHeight = Math.max(6, descLines.length * 4.5 + 1.5);
+                    ensureSpace(rowHeight + 2);
+                    doc.setFont('helvetica', 'normal');
+                    doc.setTextColor(30, 41, 59);
+                    doc.text(p.date, margin + 2, y);
+                    doc.text(descLines, margin + 28, y);
+                    const qtyRate = p.quantity && p.unitPrice
+                        ? `${p.quantity} x ${p.unitPrice.toLocaleString()}`
+                        : '-';
+                    doc.text(qtyRate, margin + 118, y);
+                    doc.text(formatMoney(p.amount), pageWidth - margin - 2, y, { align: 'right' });
+                    y += rowHeight;
+                });
+            }
+
+            ensureSpace(10);
+            doc.setDrawColor(203, 213, 225);
+            doc.line(margin, y, pageWidth - margin, y);
+            y += 5;
+            doc.setFont('helvetica', 'bold');
+            doc.setTextColor(15, 23, 42);
+            doc.text('Purchases Subtotal:', margin + 110, y);
+            doc.text(formatMoney(totalPurchases), pageWidth - margin - 2, y, { align: 'right' });
+            y += 11;
+
+            // Payment History Table
+            ensureSpace(22);
+            doc.setFontSize(11);
+            doc.setFont('helvetica', 'bold');
+            doc.setTextColor(15, 23, 42);
+            doc.text(`PAYMENT HISTORY (${filteredPayments.length})`, margin, y);
+            y += 5;
+
+            doc.setFillColor(241, 245, 249);
+            doc.rect(margin, y, contentWidth, 7, 'F');
+            doc.setFontSize(8.5);
+            doc.setTextColor(71, 85, 105);
+            doc.text('Date', margin + 2, y + 4.8);
+            doc.text('Method', margin + 28, y + 4.8);
+            doc.text('Note / Reference', margin + 65, y + 4.8);
+            doc.text('Amount', pageWidth - margin - 2, y + 4.8, { align: 'right' });
+            y += 10;
+
+            doc.setFont('helvetica', 'normal');
+            doc.setTextColor(30, 41, 59);
+            if (filteredPayments.length === 0) {
+                doc.setFont('helvetica', 'italic');
+                doc.setTextColor(148, 163, 184);
+                doc.text('No direct payment records in this period.', margin + 2, y);
+                y += 7;
+            } else {
+                filteredPayments.forEach(p => {
+                    const noteLines = doc.splitTextToSize(p.note || '-', 75) as string[];
+                    const rowHeight = Math.max(6, noteLines.length * 4.5 + 1.5);
+                    ensureSpace(rowHeight + 2);
+                    doc.setFont('helvetica', 'normal');
+                    doc.setTextColor(30, 41, 59);
+                    doc.text(p.date, margin + 2, y);
+                    doc.text(p.method === 'Money' ? 'Cash' : p.method, margin + 28, y);
+                    doc.text(noteLines, margin + 65, y);
+                    doc.setTextColor(5, 150, 105);
+                    doc.text(formatMoney(p.amount), pageWidth - margin - 2, y, { align: 'right' });
+                    y += rowHeight;
+                });
+            }
+
+            ensureSpace(10);
+            doc.setDrawColor(203, 213, 225);
+            doc.line(margin, y, pageWidth - margin, y);
+            y += 5;
+            doc.setFont('helvetica', 'bold');
+            doc.setTextColor(5, 150, 105);
+            doc.text('Direct Payments Subtotal:', margin + 100, y);
+            doc.text(formatMoney(totalDirectPaid), pageWidth - margin - 2, y, { align: 'right' });
+            y += 11;
+
+            // Cleared Cheques Section (if any)
+            if (clearedCheques.length > 0) {
+                ensureSpace(22);
+                doc.setFontSize(11);
+                doc.setFont('helvetica', 'bold');
+                doc.setTextColor(15, 23, 42);
+                doc.text(`CLEARED CHEQUES (${clearedCheques.length})`, margin, y);
+                y += 5;
+
+                doc.setFillColor(241, 245, 249);
+                doc.rect(margin, y, contentWidth, 7, 'F');
+                doc.setFontSize(8.5);
+                doc.setTextColor(71, 85, 105);
+                doc.text('Cheque Date', margin + 2, y + 4.8);
+                doc.text('Cheque No.', margin + 32, y + 4.8);
+                doc.text('Note', margin + 70, y + 4.8);
+                doc.text('Amount', pageWidth - margin - 2, y + 4.8, { align: 'right' });
+                y += 10;
+
+                clearedCheques.forEach(c => {
+                    const noteLines = doc.splitTextToSize(c.note || '-', 70) as string[];
+                    const rowHeight = Math.max(6, noteLines.length * 4.5 + 1.5);
+                    ensureSpace(rowHeight + 2);
+                    doc.setFont('helvetica', 'normal');
+                    doc.setTextColor(30, 41, 59);
+                    doc.text(c.chequeDate, margin + 2, y);
+                    doc.text(c.chequeNumber || '-', margin + 32, y);
+                    doc.text(noteLines, margin + 70, y);
+                    doc.setTextColor(5, 150, 105);
+                    doc.text(formatMoney(c.amount), pageWidth - margin - 2, y, { align: 'right' });
+                    y += rowHeight;
+                });
+
+                ensureSpace(10);
+                doc.line(margin, y, pageWidth - margin, y);
+                y += 5;
+                doc.setFont('helvetica', 'bold');
+                doc.setTextColor(5, 150, 105);
+                doc.text('Cleared Cheques Subtotal:', margin + 98, y);
+                doc.text(formatMoney(totalClearedCheques), pageWidth - margin - 2, y, { align: 'right' });
+                y += 11;
+            }
+
+            // Final Balance Banner
+            ensureSpace(18);
+            doc.setFillColor(241, 245, 249);
+            doc.setDrawColor(203, 213, 225);
+            doc.roundedRect(margin, y, contentWidth, 14, 2, 2, 'FD');
+            doc.setFontSize(11);
+            doc.setFont('helvetica', 'bold');
+            doc.setTextColor(15, 23, 42);
+            doc.text('NET BALANCE DUE:', margin + 5, y + 9);
+            doc.setTextColor(balanceDue > 0 ? 220 : 5, balanceDue > 0 ? 38 : 150, balanceDue > 0 ? 38 : 105);
+            doc.text(formatMoney(balanceDue), pageWidth - margin - 5, y + 9, { align: 'right' });
+
+            const safeSupplierName = selectedSupplier.name
+                .trim()
+                .replace(/[^a-zA-Z0-9_-]+/g, '_')
+                .replace(/^_+|_+$/g, '') || 'Supplier';
+            const filename = `Supplier_Statement_${safeSupplierName}_${new Date().toISOString().split('T')[0]}.pdf`;
+            const pdfBlob = doc.output('blob');
+            downloadBlobFile(filename, pdfBlob);
         } catch (error) {
             console.error('Error generating PDF:', error);
+            setLedgerError(error instanceof Error ? error.message : 'Failed to generate supplier statement PDF.');
         } finally {
             setIsGenerating(false);
         }
@@ -961,17 +1319,27 @@ const SupplierManagement: React.FC = () => {
     // VIEW: SUPPLIER DETAIL
     // -------------------------------------------------------------
     if (view === 'detail' && selectedSupplier) {
-        const filteredPurchases = selectedSupplier.purchases.filter(p => {
-            if (dateFilter.from && p.date < dateFilter.from) return false;
-            if (dateFilter.to && p.date > dateFilter.to) return false;
-            return true;
-        });
+        const filteredPurchases = selectedSupplier.purchases
+            .filter(p => {
+                if (dateFilter.from && p.date < dateFilter.from) return false;
+                if (dateFilter.to && p.date > dateFilter.to) return false;
+                return true;
+            })
+            .sort((a, b) => {
+                const dateDiff = b.date.localeCompare(a.date);
+                return dateDiff !== 0 ? dateDiff : (b.timestamp || '').localeCompare(a.timestamp || '');
+            });
 
-        const filteredPayments = selectedSupplier.payments.filter(p => {
-            if (dateFilter.from && p.date < dateFilter.from) return false;
-            if (dateFilter.to && p.date > dateFilter.to) return false;
-            return true;
-        });
+        const filteredPayments = selectedSupplier.payments
+            .filter(p => {
+                if (dateFilter.from && p.date < dateFilter.from) return false;
+                if (dateFilter.to && p.date > dateFilter.to) return false;
+                return true;
+            })
+            .sort((a, b) => {
+                const dateDiff = b.date.localeCompare(a.date);
+                return dateDiff !== 0 ? dateDiff : (b.timestamp || '').localeCompare(a.timestamp || '');
+            });
 
         const currentPurchases = calculateTotalPurchases(filteredPurchases);
         const currentPaidCheques = calculatePaidCheques(selectedSupplier, dateFilter.from, dateFilter.to);
@@ -995,12 +1363,12 @@ const SupplierManagement: React.FC = () => {
                     </div>
                     <div className="flex gap-2">
                         <button 
-                            onClick={handleDownloadStatement}
+                            onClick={() => void handleDownloadStatement()}
                             disabled={isGenerating}
                             className="inline-flex items-center px-4 py-2 border border-slate-300 rounded-md shadow-sm text-sm font-medium text-slate-700 bg-white hover:bg-slate-50 transition-colors disabled:opacity-50"
                         >
-                            {isGenerating ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Printer className="w-4 h-4 mr-2" />}
-                            Print Statement
+                            {isGenerating ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Download className="w-4 h-4 mr-2" />}
+                            Download Statement (PDF)
                         </button>
                         <button 
                             onClick={() => handleDeleteSupplier(selectedSupplier.id)}
@@ -1043,11 +1411,37 @@ const SupplierManagement: React.FC = () => {
                 </div>
 
                 {/* Two Column Grid for Actions & Records */}
+                {ledgerError && (
+                    <div className="rounded-xl border border-red-200 bg-red-50 p-4 text-xs font-semibold text-red-700 flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                            <AlertCircle className="w-4 h-4 flex-shrink-0" />
+                            <span>{ledgerError}</span>
+                        </div>
+                        <button onClick={() => setLedgerError(null)} className="text-red-500 hover:text-red-700">
+                            <X size={16} />
+                        </button>
+                    </div>
+                )}
+
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                     {/* Left: Purchases Column */}
                     <div className="space-y-6">
                         <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100">
-                            <h2 className="text-lg font-bold text-gray-800 mb-4">{editingPurchaseId ? 'Edit Purchase Entry' : 'Add New Purchase'}</h2>
+                            <div className="flex items-center justify-between mb-4">
+                                <h2 className="text-lg font-bold text-gray-800">{editingPurchaseId ? 'Edit Purchase Entry' : 'Add New Purchase'}</h2>
+                                {editingPurchaseId && (
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            setEditingPurchaseId(null);
+                                            setPurchaseEntry({ description: '', quantity: '', unitPrice: '', amount: '', date: new Date().toISOString().split('T')[0] });
+                                        }}
+                                        className="text-xs font-semibold text-slate-500 hover:text-slate-700"
+                                    >
+                                        Cancel Edit
+                                    </button>
+                                )}
+                            </div>
                             <div className="space-y-3">
                                 <div>
                                     <label className="block text-xs font-semibold text-gray-500 mb-1">Description</label>
@@ -1073,8 +1467,14 @@ const SupplierManagement: React.FC = () => {
                                         <input type="date" value={purchaseEntry.date} onChange={e => setPurchaseEntry({ ...purchaseEntry, date: e.target.value })} className="w-full border rounded-lg px-3 py-2 text-sm bg-gray-50" />
                                     </div>
                                     <div className="flex items-end">
-                                        <button onClick={handleAddPurchase} className="w-full bg-blue-600 text-white font-bold py-2 rounded-lg text-sm hover:bg-blue-700 transition-colors">
-                                            {editingPurchaseId ? 'Update Purchase' : 'Add Purchase'}
+                                        <button
+                                            type="button"
+                                            onClick={() => void handleAddPurchase()}
+                                            disabled={isSavingPurchase}
+                                            className="w-full bg-blue-600 text-white font-bold py-2 rounded-lg text-sm hover:bg-blue-700 transition-colors disabled:opacity-50 inline-flex items-center justify-center"
+                                        >
+                                            {isSavingPurchase && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
+                                            {isSavingPurchase ? 'Saving...' : editingPurchaseId ? 'Update Purchase' : 'Add Purchase'}
                                         </button>
                                     </div>
                                 </div>
@@ -1106,8 +1506,10 @@ const SupplierManagement: React.FC = () => {
                                             </td>
                                             <td className="px-6 py-4 text-right font-black text-slate-900 whitespace-nowrap">Rs. {p.amount.toLocaleString()}</td>
                                             <td className="px-6 py-4 text-right flex items-center justify-end gap-2">
-                                                <button onClick={() => startEditPurchase(p)} className="text-blue-400 hover:text-blue-600 p-1 transition-colors" title="Edit"><Edit size={16} /></button>
-                                                <button onClick={() => handleDeletePurchase(p.id)} className="text-red-400 hover:text-red-600 p-1 transition-colors" title="Delete"><Trash2 size={16} /></button>
+                                                <button onClick={() => startEditPurchase(p)} disabled={deletingPurchaseId === p.id} className="text-blue-400 hover:text-blue-600 p-1 transition-colors disabled:opacity-50" title="Edit"><Edit size={16} /></button>
+                                                <button onClick={() => void handleDeletePurchase(p.id)} disabled={deletingPurchaseId === p.id} className="text-red-400 hover:text-red-600 p-1 transition-colors disabled:opacity-50" title="Delete">
+                                                    {deletingPurchaseId === p.id ? <Loader2 size={16} className="animate-spin" /> : <Trash2 size={16} />}
+                                                </button>
                                             </td>
                                         </tr>
                                     ))}
@@ -1122,7 +1524,21 @@ const SupplierManagement: React.FC = () => {
                     {/* Right: Payments Column */}
                     <div className="space-y-6">
                         <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100">
-                            <h2 className="text-lg font-bold text-gray-800 mb-4">{editingPaymentId ? 'Edit Payment Entry' : 'Record Payment Made'}</h2>
+                            <div className="flex items-center justify-between mb-4">
+                                <h2 className="text-lg font-bold text-gray-800">{editingPaymentId ? 'Edit Payment Entry' : 'Record Payment Made'}</h2>
+                                {editingPaymentId && (
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            setEditingPaymentId(null);
+                                            setPaymentEntry({ amount: '', date: new Date().toISOString().split('T')[0], method: 'Money', note: '' });
+                                        }}
+                                        className="text-xs font-semibold text-slate-500 hover:text-slate-700"
+                                    >
+                                        Cancel Edit
+                                    </button>
+                                )}
+                            </div>
                             <div className="space-y-3">
                                 <div>
                                     <label className="block text-xs font-semibold text-gray-500 mb-1">Amount</label>
@@ -1146,8 +1562,14 @@ const SupplierManagement: React.FC = () => {
                                     <label className="block text-xs font-semibold text-gray-500 mb-1">Note / Reference</label>
                                     <input type="text" value={paymentEntry.note} onChange={e => setPaymentEntry({ ...paymentEntry, note: e.target.value })} placeholder="e.g. Cheque No #12345" className="w-full border rounded-lg px-3 py-2 text-sm bg-gray-50" />
                                 </div>
-                                <button onClick={handleAddPayment} className="w-full bg-emerald-600 text-white font-bold py-2 rounded-lg text-sm hover:bg-emerald-700 transition-colors">
-                                    {editingPaymentId ? 'Update Payment' : 'Record Payment'}
+                                <button
+                                    type="button"
+                                    onClick={() => void handleAddPayment()}
+                                    disabled={isSavingPayment}
+                                    className="w-full bg-emerald-600 text-white font-bold py-2 rounded-lg text-sm hover:bg-emerald-700 transition-colors disabled:opacity-50 inline-flex items-center justify-center"
+                                >
+                                    {isSavingPayment && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
+                                    {isSavingPayment ? 'Saving...' : editingPaymentId ? 'Update Payment' : 'Record Payment'}
                                 </button>
                             </div>
                         </div>
@@ -1179,8 +1601,10 @@ const SupplierManagement: React.FC = () => {
                                             </td>
                                             <td className="px-6 py-4 text-right font-black text-emerald-600 whitespace-nowrap">Rs. {p.amount.toLocaleString()}</td>
                                             <td className="px-6 py-4 text-right flex items-center justify-end gap-2">
-                                                <button onClick={() => startEditPayment(p)} className="text-blue-400 hover:text-blue-600 p-1 transition-colors" title="Edit"><Edit size={16} /></button>
-                                                <button onClick={() => handleDeletePayment(p.id)} className="text-red-400 hover:text-red-600 p-1 transition-colors" title="Delete"><Trash2 size={16} /></button>
+                                                <button onClick={() => startEditPayment(p)} disabled={deletingPaymentId === p.id} className="text-blue-400 hover:text-blue-600 p-1 transition-colors disabled:opacity-50" title="Edit"><Edit size={16} /></button>
+                                                <button onClick={() => void handleDeletePayment(p.id)} disabled={deletingPaymentId === p.id} className="text-red-400 hover:text-red-600 p-1 transition-colors disabled:opacity-50" title="Delete">
+                                                    {deletingPaymentId === p.id ? <Loader2 size={16} className="animate-spin" /> : <Trash2 size={16} />}
+                                                </button>
                                             </td>
                                         </tr>
                                     ))}
@@ -1214,7 +1638,7 @@ const SupplierManagement: React.FC = () => {
                         <Landmark className="w-5 h-5 mr-2" /> Cheque Details
                     </button>
                     <button
-                        onClick={() => setIsAddModalOpen(true)}
+                        onClick={handleOpenAddSupplierModal}
                         className="inline-flex items-center justify-center px-4 py-2 text-sm font-medium text-white bg-primary-600 border border-transparent rounded-lg shadow-sm hover:bg-primary-700 transition-colors"
                     >
                         <PlusCircle className="w-5 h-5 mr-2" /> Add Supplier
@@ -1411,6 +1835,20 @@ const SupplierManagement: React.FC = () => {
                     <div className="bg-white rounded-2xl shadow-2xl p-6 w-full max-w-md animate-in fade-in zoom-in duration-200">
                         <h2 className="text-xl font-bold mb-4 text-slate-900">Add New Supplier</h2>
                         <div className="space-y-4">
+                            {isAllBranchesScope && branches.length > 0 && (
+                                <div>
+                                    <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">Branch</label>
+                                    <select
+                                        value={newSupplier.branchId}
+                                        onChange={e => setNewSupplier({ ...newSupplier, branchId: e.target.value })}
+                                        className="w-full border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm font-semibold bg-slate-50 focus:bg-white focus:border-indigo-500 focus:outline-none"
+                                    >
+                                        {branches.map(branch => (
+                                            <option key={branch.id} value={branch.id}>{branch.name}</option>
+                                        ))}
+                                    </select>
+                                </div>
+                            )}
                             <div>
                                 <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">Supplier Name</label>
                                 <input
@@ -1431,18 +1869,28 @@ const SupplierManagement: React.FC = () => {
                                     placeholder="077XXXXXXX"
                                 />
                             </div>
+                            {supplierModalError && (
+                                <div className="rounded-xl border border-red-200 bg-red-50 p-3 text-xs font-semibold text-red-700">
+                                    {supplierModalError}
+                                </div>
+                            )}
                             <div className="flex justify-end gap-3 pt-4 border-t border-slate-100">
                                 <button
+                                    type="button"
+                                    disabled={isSavingSupplier}
                                     onClick={() => setIsAddModalOpen(false)}
-                                    className="px-4 py-2 text-slate-600 hover:bg-slate-100 rounded-xl font-bold text-xs"
+                                    className="px-4 py-2 text-slate-600 hover:bg-slate-100 rounded-xl font-bold text-xs disabled:opacity-50"
                                 >
                                     Cancel
                                 </button>
                                 <button
-                                    onClick={handleAddSupplier}
-                                    className="px-5 py-2.5 bg-indigo-600 text-white rounded-xl font-bold text-xs hover:bg-indigo-700 shadow-md"
+                                    type="button"
+                                    disabled={isSavingSupplier}
+                                    onClick={() => void handleAddSupplier()}
+                                    className="inline-flex items-center px-5 py-2.5 bg-indigo-600 text-white rounded-xl font-bold text-xs hover:bg-indigo-700 shadow-md disabled:opacity-50"
                                 >
-                                    Save Supplier
+                                    {isSavingSupplier && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
+                                    {isSavingSupplier ? 'Saving...' : 'Save Supplier'}
                                 </button>
                             </div>
                         </div>

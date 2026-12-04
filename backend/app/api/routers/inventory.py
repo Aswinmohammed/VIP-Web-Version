@@ -1,16 +1,23 @@
 from __future__ import annotations
 
-import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 import re
+import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from backend.app.database import get_db
-from backend.app.dependencies import AuthenticatedActor, apply_branch_scope, ensure_branch_in_tenant, get_current_actor, resolve_branch_scope
+from backend.app.dependencies import (
+    AuthenticatedActor,
+    apply_branch_scope,
+    ensure_branch_in_tenant,
+    get_current_actor,
+    has_production_access,
+    resolve_branch_scope,
+)
 from backend.app.models import Branch, InventoryItem
 from backend.app.schemas import InventoryItemCreate, InventoryItemRead
 
@@ -22,19 +29,18 @@ _ITEM_CODE_SANITIZER = re.compile(r"[^A-Z0-9]+")
 
 
 def _generate_fab_item_code(db: Session, tenant_id: uuid.UUID) -> str:
-    """Generate sequential FABxxxx item codes (FAB0001, FAB0002, ...)."""
-    last_code = db.scalar(
-        select(func.max(InventoryItem.item_code))
-        .where(
+    """Generate sequential FABxxxx item codes safely past 9999 without lexicographic collisions."""
+    existing_codes = db.scalars(
+        select(InventoryItem.item_code).where(
             InventoryItem.tenant_id == tenant_id,
             InventoryItem.item_code.like("FAB%"),
         )
     )
-    if last_code and len(last_code) > 3 and last_code[3:].isdigit():
-        next_num = int(last_code[3:]) + 1
-    else:
-        next_num = 1
-    return f"FAB{next_num:04d}"
+    max_num = 0
+    for code in existing_codes:
+        if code and len(code) > 3 and code[3:].isdigit():
+            max_num = max(max_num, int(code[3:]))
+    return f"FAB{max_num + 1:04d}"
 
 
 def _normalize_item_code(value: str | None, fallback_name: str) -> str:
@@ -45,15 +51,6 @@ def _normalize_item_code(value: str | None, fallback_name: str) -> str:
 
 def _default_barcode_value(item_code: str) -> str:
     return item_code
-
-
-def _has_production_access(db: Session, actor: AuthenticatedActor) -> bool:
-    if actor.is_master_admin:
-        return True
-    if actor.branch_id is None:
-        return False
-    branch = db.scalar(select(Branch).where(Branch.id == actor.branch_id, Branch.tenant_id == actor.tenant_id))
-    return bool(branch and branch.is_production_hub)
 
 
 def _is_str_branch(branch: Branch | None) -> bool:
@@ -86,7 +83,7 @@ def _get_actor_branch(db: Session, actor: AuthenticatedActor) -> Branch | None:
 
 
 def _apply_inventory_scope(stmt, db: Session, actor: AuthenticatedActor, branch_id: uuid.UUID | None = None, include_shared: bool = False):
-    if _has_production_access(db, actor):
+    if has_production_access(db, actor):
         stmt = stmt.where(InventoryItem.tenant_id == actor.tenant_id)
         if branch_id is not None:
             stmt = stmt.where(InventoryItem.branch_id == branch_id)
@@ -104,7 +101,7 @@ def _apply_inventory_scope(stmt, db: Session, actor: AuthenticatedActor, branch_
 
 
 def _resolve_inventory_branch_id(db: Session, actor: AuthenticatedActor, requested_branch_id: uuid.UUID | None) -> uuid.UUID | None:
-    if _has_production_access(db, actor):
+    if has_production_access(db, actor):
         return requested_branch_id or actor.branch_id
     return resolve_branch_scope(actor, requested_branch_id)
 
@@ -231,7 +228,7 @@ def create_inventory_item(
         is_active=payload.is_active,
     )
     if item.last_updated is None:
-        item.last_updated = datetime.utcnow()
+        item.last_updated = datetime.now(timezone.utc)
     db.add(item)
     db.commit()
     db.refresh(item)
@@ -266,7 +263,7 @@ def update_inventory_item(
     item.unit_price = payload.unit_price
     item.mrp = payload.mrp
     item.wholesale_price = payload.wholesale_price
-    item.last_updated = payload.last_updated or datetime.utcnow()
+    item.last_updated = payload.last_updated or datetime.now(timezone.utc)
     item.is_active = payload.is_active
     db.commit()
     db.refresh(item)
@@ -289,7 +286,7 @@ def adjust_inventory_stock(
             detail=f"Insufficient stock. Available: {item.quantity}, requested deduction: {abs(delta)}",
         )
     item.quantity = new_quantity
-    item.last_updated = datetime.utcnow()
+    item.last_updated = datetime.now(timezone.utc)
     db.commit()
     db.refresh(item)
     return item

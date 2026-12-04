@@ -15,10 +15,11 @@ from backend.app.dependencies import (
     apply_branch_scope,
     ensure_branch_in_tenant,
     get_current_actor,
+    has_production_access,
     resolve_branch_scope,
 )
-from backend.app.models import Branch, Customer, InventoryItem, MeasurementSet, MeasurementValue, Order, OrderItem, OrderStatus, Payment
-from backend.app.schemas import OrderCreate, OrderRead, OrderStatusUpdate, PaymentInput, PaymentRead, ProductionNotificationRead
+from backend.app.models import Branch, Customer, InventoryItem, MeasurementSet, MeasurementValue, Order, OrderCollection, OrderCollectionItem as OrderCollectionItemModel, OrderItem, OrderStatus, Payment
+from backend.app.schemas import OrderCollectionCreate, OrderCollectionRead, OrderCreate, OrderRead, OrderStatusUpdate, PaymentInput, PaymentRead, ProductionNotificationRead
 from backend.app.services.pdf import render_invoice_pdf
 from backend.app.services.sms import (
     dispatch_sms_logs_now,
@@ -103,20 +104,9 @@ def _normalized_phone_expression(column):
     return expression
 
 
-def _has_production_access(db: Session, actor: AuthenticatedActor) -> bool:
-    if actor.is_master_admin:
-        return True
-    if actor.branch_id is None:
-        return False
-    branch = db.scalar(select(Branch).where(Branch.id == actor.branch_id, Branch.tenant_id == actor.tenant_id))
-    if not branch:
-        return False
-    return bool(branch.is_production_hub)
-
-
 def _apply_order_scope(stmt, db: Session, actor: AuthenticatedActor, branch_id: uuid.UUID | None = None):
     stmt = stmt.where(Order.tenant_id == actor.tenant_id)
-    if _has_production_access(db, actor):
+    if has_production_access(db, actor):
         if branch_id is not None:
             stmt = stmt.where(Order.branch_id == branch_id)
         return stmt
@@ -124,7 +114,7 @@ def _apply_order_scope(stmt, db: Session, actor: AuthenticatedActor, branch_id: 
 
 
 def _resolve_order_branch_id(db: Session, actor: AuthenticatedActor, requested_branch_id: uuid.UUID | None) -> uuid.UUID | None:
-    if _has_production_access(db, actor):
+    if has_production_access(db, actor):
         return requested_branch_id or actor.branch_id
     return resolve_branch_scope(actor, requested_branch_id)
 
@@ -227,6 +217,7 @@ def _serialize_order(order: Order, include_measurements: bool = True) -> dict:
             {
                 "id": payment.id,
                 "legacy_id": payment.legacy_id,
+                "collection_id": payment.collection_id,
                 "amount": payment.amount,
                 "payment_date": payment.payment_date,
                 "method": payment.method,
@@ -238,6 +229,17 @@ def _serialize_order(order: Order, include_measurements: bool = True) -> dict:
             for payment in order.payments
         ],
     }
+
+
+def _ready_quantity_for_collection(order: Order, item: OrderItem) -> int:
+    if item.completion_status.value == "completed":
+        return item.quantity
+    if item.completion_data:
+        completed_count = sum(bool(value) for value in item.completion_data)
+        return min(item.quantity, max(item.completed_quantity or 0, completed_count))
+    if order.status in {OrderStatus.COMPLETED, OrderStatus.PACKED, OrderStatus.DELIVERED} and not (item.completed_quantity or 0):
+        return item.quantity
+    return min(item.quantity, max(0, item.completed_quantity or 0))
 
 
 def _next_measurement_version(db: Session, customer_id: uuid.UUID, dress_type: str) -> int:
@@ -337,7 +339,7 @@ def _replace_order_payload(db: Session, actor: AuthenticatedActor, order: Order,
         Customer.tenant_id == actor.tenant_id,
         Customer.branch_id == scoped_branch_id,
     )
-    if not _has_production_access(db, actor):
+    if not has_production_access(db, actor):
         customer_stmt = apply_branch_scope(customer_stmt, Customer, actor, scoped_branch_id)
     customer = db.scalar(customer_stmt)
     if not customer:
@@ -357,55 +359,123 @@ def _replace_order_payload(db: Session, actor: AuthenticatedActor, order: Order,
     order.call_history = payload.call_history
     order.bag_count = payload.bag_count
 
+    existing_items_by_id = {str(item.id): item for item in order.items}
+    existing_items_by_id.update({item.legacy_id: item for item in order.items if item.legacy_id})
+    collection_quantities = dict(db.execute(
+        select(OrderCollectionItemModel.order_item_id, func.sum(OrderCollectionItemModel.quantity))
+        .join(OrderCollection, OrderCollection.id == OrderCollectionItemModel.collection_id)
+        .where(OrderCollection.order_id == order.id, OrderCollection.tenant_id == actor.tenant_id)
+        .group_by(OrderCollectionItemModel.order_item_id)
+    ).all())
+    payload_item_ids = [entry.id for entry in payload.items if entry.id]
+    if len(payload_item_ids) != len(set(payload_item_ids)):
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Order contains duplicate item identifiers")
+    matched_item_ids: set[uuid.UUID] = set()
+
     for measurement_set in list(order.measurement_sets):
         db.delete(measurement_set)
-    for payment in list(order.payments):
-        db.delete(payment)
-    for item in list(order.items):
-        db.delete(item)
-    db.flush()
 
     for item_payload in payload.items:
-        order_item = OrderItem(
-            tenant_id=actor.tenant_id,
-            branch_id=scoped_branch_id,
-            order_id=order.id,
-            legacy_id=item_payload.id,
-            dress_type=item_payload.dress_type,
-            sub_name=item_payload.sub_name,
-            inventory_item_id=item_payload.inventory_item_id,
-            cloth_code=item_payload.cloth_code,
-            cloth_name=item_payload.cloth_name,
-            cloth_size=item_payload.cloth_size,
-            stitch_fee=item_payload.stitch_fee,
-            quantity=item_payload.quantity,
-            price_per_unit=item_payload.price_per_unit,
-            item_index=item_payload.item_index,
-            note=item_payload.note,
-            is_cut=item_payload.is_cut,
-            quality=item_payload.quality,
-            completed_quantity=item_payload.completed_quantity,
-            completion_data=item_payload.completion_data,
-            completion_status=item_payload.completion_status,
-        )
-        db.add(order_item)
-        db.flush()
-        _create_measurement_snapshot(db, actor, payload.customer_id, scoped_branch_id, order, order_item, item_payload.measurements)
-
-    for payment_payload in payload.payments:
-        db.add(
-            Payment(
+        order_item = existing_items_by_id.get(item_payload.id or "")
+        if order_item is not None:
+            matched_item_ids.add(order_item.id)
+            collected_quantity = int(collection_quantities.get(order_item.id) or 0)
+            if item_payload.quantity < collected_quantity:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Cannot reduce {order_item.dress_type} quantity below its {collected_quantity} already collected item(s)",
+                )
+            order_item.branch_id = scoped_branch_id
+            order_item.legacy_id = order_item.legacy_id or (item_payload.id if item_payload.id != str(order_item.id) else None)
+            order_item.dress_type = item_payload.dress_type
+            order_item.sub_name = item_payload.sub_name
+            order_item.inventory_item_id = item_payload.inventory_item_id
+            order_item.cloth_code = item_payload.cloth_code
+            order_item.cloth_name = item_payload.cloth_name
+            order_item.cloth_size = item_payload.cloth_size
+            order_item.stitch_fee = item_payload.stitch_fee
+            order_item.quantity = item_payload.quantity
+            order_item.price_per_unit = item_payload.price_per_unit
+            order_item.item_index = item_payload.item_index
+            order_item.note = item_payload.note
+            order_item.is_cut = item_payload.is_cut
+            order_item.quality = item_payload.quality
+            order_item.completed_quantity = item_payload.completed_quantity
+            order_item.completion_data = item_payload.completion_data
+            order_item.completion_status = item_payload.completion_status
+        else:
+            order_item = OrderItem(
                 tenant_id=actor.tenant_id,
                 branch_id=scoped_branch_id,
                 order_id=order.id,
-                collector_user_id=actor.id,
-                amount=payment_payload.amount,
-                payment_date=payment_payload.payment_date,
-                method=payment_payload.method,
-                sub_name=payment_payload.sub_name,
-                note=payment_payload.note,
+                legacy_id=item_payload.id,
+                dress_type=item_payload.dress_type,
+                sub_name=item_payload.sub_name,
+                inventory_item_id=item_payload.inventory_item_id,
+                cloth_code=item_payload.cloth_code,
+                cloth_name=item_payload.cloth_name,
+                cloth_size=item_payload.cloth_size,
+                stitch_fee=item_payload.stitch_fee,
+                quantity=item_payload.quantity,
+                price_per_unit=item_payload.price_per_unit,
+                item_index=item_payload.item_index,
+                note=item_payload.note,
+                is_cut=item_payload.is_cut,
+                quality=item_payload.quality,
+                completed_quantity=item_payload.completed_quantity,
+                completion_data=item_payload.completion_data,
+                completion_status=item_payload.completion_status,
             )
-        )
+            db.add(order_item)
+            db.flush()
+        _create_measurement_snapshot(db, actor, payload.customer_id, scoped_branch_id, order, order_item, item_payload.measurements)
+
+    for existing_item in list(order.items):
+        if existing_item.id in matched_item_ids:
+            continue
+        collected_quantity = int(collection_quantities.get(existing_item.id) or 0)
+        if collected_quantity:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Cannot remove {existing_item.dress_type}; {collected_quantity} item(s) have already been collected",
+            )
+        db.delete(existing_item)
+
+    existing_payments_by_id = {str(payment.id): payment for payment in order.payments}
+    existing_payments_by_id.update({payment.legacy_id: payment for payment in order.payments if payment.legacy_id})
+    submitted_payment_ids = {payment_payload.id for payment_payload in payload.payments if payment_payload.id}
+    for existing_payment in list(order.payments):
+        if existing_payment.collection_id is not None:
+            continue
+        if str(existing_payment.id) not in submitted_payment_ids and existing_payment.legacy_id not in submitted_payment_ids:
+            db.delete(existing_payment)
+
+    for payment_payload in payload.payments:
+        if payment_payload.collection_id is not None:
+            linked_collection = db.scalar(select(OrderCollection.id).where(
+                OrderCollection.id == payment_payload.collection_id,
+                OrderCollection.order_id == order.id,
+                OrderCollection.tenant_id == actor.tenant_id,
+            ))
+            if linked_collection is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Collection not found in this order")
+        payment = existing_payments_by_id.get(payment_payload.id or "")
+        if payment is not None and payment.collection_id is not None:
+            continue
+        if payment is None:
+            payment = Payment(
+                tenant_id=actor.tenant_id,
+                branch_id=scoped_branch_id,
+                order_id=order.id,
+                collection_id=payment_payload.collection_id,
+                collector_user_id=actor.id,
+            )
+            db.add(payment)
+        payment.amount = payment_payload.amount
+        payment.payment_date = payment_payload.payment_date
+        payment.method = payment_payload.method
+        payment.sub_name = payment_payload.sub_name
+        payment.note = payment_payload.note
 
 
 @router.get("", response_model=list[OrderRead])
@@ -532,7 +602,7 @@ def create_order(
         Customer.tenant_id == actor.tenant_id,
         Customer.branch_id == scoped_branch_id,
     )
-    if not _has_production_access(db, actor):
+    if not has_production_access(db, actor):
         customer_stmt = apply_branch_scope(customer_stmt, Customer, actor, scoped_branch_id)
     customer = db.scalar(customer_stmt)
     if not customer:
@@ -738,6 +808,172 @@ def update_order_status(
     return _serialize_order(_get_order_or_404(db, actor, order_id))
 
 
+def _serialize_collection(collection: OrderCollection) -> dict:
+    return {
+        "id": collection.id,
+        "order_id": collection.order_id,
+        "collected_at": collection.collected_at,
+        "received_by": collection.received_by,
+        "note": collection.note,
+        "recorded_by_user_id": collection.recorded_by_user_id,
+        "recorded_by_username": collection.recorded_by_user.username if collection.recorded_by_user else None,
+        "items": [
+            {
+                "order_item_id": entry.order_item_id,
+                "dress_type": entry.dress_type,
+                "sub_name": entry.sub_name,
+                "quantity": entry.quantity,
+            }
+            for entry in collection.items
+        ],
+        "payments": [
+            {
+                "id": payment.id,
+                "legacy_id": payment.legacy_id,
+                "collection_id": payment.collection_id,
+                "amount": payment.amount,
+                "payment_date": payment.payment_date,
+                "method": payment.method,
+                "sub_name": payment.sub_name,
+                "note": payment.note,
+                "collector_user_id": payment.collector_user_id,
+                "branch_id": payment.branch_id,
+            }
+            for payment in collection.payments
+        ],
+    }
+
+
+@router.get("/{order_id}/collections", response_model=list[OrderCollectionRead])
+def list_order_collections(
+    order_id: uuid.UUID,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    _get_order_or_404(db, actor, order_id)
+    stmt = (
+        select(OrderCollection)
+        .options(
+            selectinload(OrderCollection.items).selectinload(OrderCollectionItemModel.order_item),
+            selectinload(OrderCollection.payments),
+            selectinload(OrderCollection.recorded_by_user),
+        )
+        .where(OrderCollection.order_id == order_id, OrderCollection.tenant_id == actor.tenant_id)
+        .order_by(OrderCollection.collected_at.desc())
+    )
+    return [_serialize_collection(collection) for collection in db.scalars(stmt)]
+
+
+@router.post("/{order_id}/collections", response_model=OrderCollectionRead, status_code=status.HTTP_201_CREATED)
+def create_order_collection(
+    order_id: uuid.UUID,
+    payload: OrderCollectionCreate,
+    background_tasks: BackgroundTasks,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    db: Session = Depends(get_db),
+) -> dict:
+    order = _get_order_or_404(db, actor, order_id)
+    requested_item_ids = [entry.order_item_id for entry in payload.items]
+    if len(requested_item_ids) != len(set(requested_item_ids)):
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Each dress line can appear only once per collection")
+
+    locked_items = list(db.scalars(
+        select(OrderItem)
+        .where(
+            OrderItem.id.in_(requested_item_ids),
+            OrderItem.order_id == order.id,
+            OrderItem.tenant_id == actor.tenant_id,
+            OrderItem.branch_id == order.branch_id,
+        )
+        .with_for_update()
+    ))
+    if len(locked_items) != len(requested_item_ids):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="One or more dress lines were not found in this order")
+
+    collected_totals = dict(db.execute(
+        select(OrderCollectionItemModel.order_item_id, func.sum(OrderCollectionItemModel.quantity))
+        .join(OrderCollection, OrderCollection.id == OrderCollectionItemModel.collection_id)
+        .where(
+            OrderCollection.order_id == order.id,
+            OrderCollection.tenant_id == actor.tenant_id,
+            OrderCollectionItemModel.tenant_id == actor.tenant_id,
+        )
+        .group_by(OrderCollectionItemModel.order_item_id)
+    ).all())
+    requested_by_id = {entry.order_item_id: entry.quantity for entry in payload.items}
+    item_by_id = {item.id: item for item in locked_items}
+    for item_id, requested_quantity in requested_by_id.items():
+        item = item_by_id[item_id]
+        ready_quantity = _ready_quantity_for_collection(order, item)
+        already_collected = int(collected_totals.get(item_id) or 0)
+        available_quantity = max(0, ready_quantity - already_collected)
+        if requested_quantity > available_quantity:
+            member = f" ({item.sub_name})" if item.sub_name else ""
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Only {available_quantity} ready, uncollected {item.dress_type}{member} item(s) remain",
+            )
+
+    collection = OrderCollection(
+        tenant_id=actor.tenant_id,
+        branch_id=order.branch_id,
+        order_id=order.id,
+        received_by=payload.received_by.strip(),
+        note=payload.note.strip() if payload.note else None,
+        recorded_by_user_id=actor.id,
+    )
+    db.add(collection)
+    db.flush()
+
+    for item_id, quantity in requested_by_id.items():
+        db.add(OrderCollectionItemModel(
+            tenant_id=actor.tenant_id,
+            branch_id=order.branch_id,
+            collection_id=collection.id,
+            order_item_id=item_id,
+            dress_type=item_by_id[item_id].dress_type,
+            sub_name=item_by_id[item_id].sub_name,
+            quantity=quantity,
+        ))
+
+    for payment_payload in payload.payments:
+        db.add(Payment(
+            tenant_id=actor.tenant_id,
+            branch_id=order.branch_id,
+            order_id=order.id,
+            collection_id=collection.id,
+            collector_user_id=actor.id,
+            amount=payment_payload.amount,
+            payment_date=payment_payload.payment_date,
+            method=payment_payload.method,
+            sub_name=payment_payload.payer_name.strip() if payment_payload.payer_name else None,
+            note=payment_payload.note,
+        ))
+
+    db.commit()
+    loaded_collection = db.scalar(
+        select(OrderCollection)
+        .options(
+            selectinload(OrderCollection.items).selectinload(OrderCollectionItemModel.order_item),
+            selectinload(OrderCollection.payments),
+            selectinload(OrderCollection.recorded_by_user),
+        )
+        .where(OrderCollection.id == collection.id, OrderCollection.tenant_id == actor.tenant_id)
+    )
+    if loaded_collection is None:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Collection was saved but could not be loaded")
+
+    if loaded_collection.payments and order.customer is not None:
+        queued_logs: list[object | None] = []
+        for payment in loaded_collection.payments:
+            queued_logs.append(queue_payment_confirmation_sms(db, order, payment, order.customer))
+        queued_logs.append(queue_thank_you_sms(db, order, order.customer))
+        db.commit()
+        _schedule_immediate_sms_dispatch(background_tasks, queued_logs)
+
+    return _serialize_collection(loaded_collection)
+
+
 @router.post("/{order_id}/payments", response_model=PaymentRead, status_code=status.HTTP_201_CREATED)
 def add_payment(
     order_id: uuid.UUID,
@@ -747,10 +983,19 @@ def add_payment(
     db: Session = Depends(get_db),
 ) -> Payment:
     order = _get_order_or_404(db, actor, order_id)
+    if payload.collection_id is not None:
+        collection = db.scalar(select(OrderCollection).where(
+            OrderCollection.id == payload.collection_id,
+            OrderCollection.order_id == order.id,
+            OrderCollection.tenant_id == actor.tenant_id,
+        ))
+        if collection is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Collection not found in this order")
     payment = Payment(
         tenant_id=actor.tenant_id,
         branch_id=order.branch_id,
         order_id=order.id,
+        collection_id=payload.collection_id,
         collector_user_id=actor.id,
         amount=payload.amount,
         payment_date=payload.payment_date,
@@ -780,6 +1025,15 @@ def delete_order(
     db: Session = Depends(get_db),
 ) -> None:
     order = _get_order_or_404(db, actor, order_id)
+    has_collection_history = db.scalar(select(OrderCollection.id).where(
+        OrderCollection.order_id == order.id,
+        OrderCollection.tenant_id == actor.tenant_id,
+    ).limit(1))
+    if has_collection_history:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This order has dress collection history and cannot be deleted. Cancel the order to preserve its audit trail.",
+        )
     if order.status != OrderStatus.CANCELLED:
         _adjust_inventory_for_order_items(db, actor, list(order.items), is_restore=True)
     db.delete(order)
@@ -789,7 +1043,17 @@ def delete_order(
 @router.get("/{order_id}/invoice.pdf")
 def download_invoice(order_id: uuid.UUID, actor: AuthenticatedActor = Depends(get_current_actor), db: Session = Depends(get_db)) -> Response:
     order = _get_order_or_404(db, actor, order_id)
-    pdf_bytes = render_invoice_pdf(order, order.customer)
+    collections = list(db.scalars(
+        select(OrderCollection)
+        .options(
+            selectinload(OrderCollection.items),
+            selectinload(OrderCollection.payments),
+            selectinload(OrderCollection.recorded_by_user),
+        )
+        .where(OrderCollection.order_id == order.id, OrderCollection.tenant_id == actor.tenant_id)
+        .order_by(OrderCollection.collected_at.asc())
+    ))
+    pdf_bytes = render_invoice_pdf(order, order.customer, collections)
     headers = {"Content-Disposition": f'inline; filename="{order.order_number}.pdf"'}
     return Response(content=pdf_bytes, media_type="application/pdf", headers=headers)
 
