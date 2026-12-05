@@ -407,6 +407,8 @@ class Employee(UUIDPrimaryKeyMixin, TimestampMixin, BranchScopedMixin, LegacyIdM
     salary_source_branch_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("branches.id", ondelete="SET NULL"), nullable=True, index=True)
     piece_rates: Mapped[dict[str, float] | None] = mapped_column(JSON, nullable=True)
     branch_piece_rate_history: Mapped[list[dict[str, object]] | None] = mapped_column(JSON, nullable=True)
+    manager_daily_rate_history: Mapped[list[dict[str, object]] | None] = mapped_column(JSON, nullable=True)
+    manager_settlements: Mapped[list[dict[str, object]] | None] = mapped_column(JSON, nullable=True)
     joined_date: Mapped[date | None] = mapped_column(Date, nullable=True)
 
     work_logs: Mapped[list["EmployeeWorkLog"]] = relationship(back_populates="employee", cascade="all, delete-orphan")
@@ -533,6 +535,20 @@ class SupplierCheque(UUIDPrimaryKeyMixin, TimestampMixin, BranchScopedMixin, Bas
     created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
 
     supplier: Mapped["Supplier | None"] = relationship(back_populates="cheques")
+
+
+class DressCatalogItem(UUIDPrimaryKeyMixin, TimestampMixin, TenantScopedMixin, Base):
+    __tablename__ = "dress_catalog_items"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "name", name="uq_dress_catalog_tenant_name"),
+        CheckConstraint("unit_price >= 0", name="ck_dress_catalog_unit_price_non_negative"),
+        Index("idx_dress_catalog_tenant_sort", "tenant_id", "sort_order", "name"),
+    )
+
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    unit_price: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0.00"), nullable=False)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
 
 class SmsSettings(UUIDPrimaryKeyMixin, TimestampMixin, TenantScopedMixin, Base):

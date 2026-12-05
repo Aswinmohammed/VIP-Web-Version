@@ -1,6 +1,6 @@
 
 import { createContext, Dispatch, SetStateAction } from 'react';
-import { Branch, CurrentUser, Customer, Order, InventoryItem, Expense, Settings, MaterialSale, Employee, SalaryPayment, Supplier, SupplierPayment, SupplierPurchase, WorkLog, OrderAction, Page } from '../types';
+import { Branch, CurrentUser, Customer, DressCatalogItem, Order, InventoryItem, Expense, Settings, MaterialSale, Employee, SalaryPayment, Supplier, SupplierPayment, SupplierPurchase, WorkLog, OrderAction, Page } from '../types';
 
 interface AppContextType {
   isCloudMode: boolean;
@@ -34,6 +34,9 @@ interface AppContextType {
   saveSupplierPayment: (supplierId: string, payment: SupplierPayment) => Promise<SupplierPayment>;
   deleteSupplierPayment: (supplierId: string, paymentId: string) => Promise<void>;
   refreshCloudData: (options?: { silent?: boolean }) => Promise<void>;
+  dressPrices: DressCatalogItem[];
+  saveDressPrice: (payload: { id?: string; name: string; unitPrice: number; sortOrder?: number; isActive?: boolean }) => Promise<DressCatalogItem>;
+  deleteDressPrice: (itemId: string) => Promise<void>;
   isPageLoading: boolean;
   pageLoadingLabel: string;
   getInvoiceUrl: (orderId: string) => string | null;

@@ -1,10 +1,11 @@
 
 import React, { useState, useContext, useEffect, useMemo, useRef } from 'react';
 import { AppContext } from '../context/AppContext';
-import { Order, OrderItem, Measurement, Page, DEFAULT_MEASUREMENTS, DressType, Payment, Customer, OrderDelivery } from '../types';
+import { Order, OrderItem, Measurement, Page, DressType, Payment, Customer, OrderDelivery } from '../types';
 import { PlusCircle, Trash2, Save, XCircle, Ruler, Calculator, FileText, Search, ChevronRight, ChevronDown, UserPlus, History, Clock, Scan, Scissors, Phone, Check } from 'lucide-react';
 import CustomerForm from './CustomerForm';
 import { calculateOrderTotals } from '../utils/orderUtils';
+import { buildDressHierarchy, getDefaultMeasurementsForDress } from '../utils/dressUtils';
 import { fetchCloudOrder, fetchOrderDeliveries } from '../utils/cloudApi';
 import OrderDeliveryModal from './OrderDeliveryModal';
 
@@ -25,24 +26,6 @@ interface MeasurementInputState {
   suggestions: MeasurementSuggestion[];
   selectedIndex: number;
 }
-
-const DRESS_HIERARCHY = [
-  { label: 'Shirt', variants: ['Full Sleeve', 'Half Sleeve'] },
-  { label: 'School Shirt' },
-  { label: 'Trouser', variants: ['Official', 'Denim', 'Cut Model'] },
-  { label: 'School Trouser' },
-  { label: 'Thobe' },
-  { label: 'Kurta' },
-  { label: 'Thobe with pajama' },
-  { label: 'Jubba' },
-  { label: 'Jubba with pajama' },
-  { label: 'Coat' },
-  { label: 'Waist Coat' },
-  { label: 'Bow' },
-  { label: 'Elastic Trouser' },
-  { label: 'Elastic Shorts' },
-  { label: 'Band Shorts' }
-];
 
 function toOrderPrefix(branchCode?: string, isProductionHub?: boolean): string {
   if (isProductionHub) {
@@ -78,7 +61,8 @@ function parseFlexibleNumber(value: string): number {
 
 const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
   const context = useContext(AppContext);
-  const { customers, orders, setOrders, inventory, activeBranchId, currentUser, accessToken, currentBranch, settings, setSettings, saveCustomer, saveOrder, canUseOrderAction, isAllBranchesScope, getBranchName } = context!;
+  const { customers, orders, setOrders, inventory, activeBranchId, currentUser, accessToken, currentBranch, settings, setSettings, saveCustomer, saveOrder, canUseOrderAction, isAllBranchesScope, getBranchName, dressPrices } = context!;
+  const dressHierarchy = useMemo(() => buildDressHierarchy(dressPrices), [dressPrices]);
   const canManageProductionStatuses = isAllBranchesScope || currentBranch?.isProductionHub || canUseOrderAction('track_completion');
   const blockedStatusValues: Order['status'][] = ['In Progress', 'Completed', 'Packed'];
   const isSharedInventoryItem = (item: { branchId: string }) => (
@@ -449,7 +433,7 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
       item.measurements = histData.measurements.map(m => ({ ...m, id: createClientId('MEAS') }));
       item.note = histData.note || '';
     } else {
-      item.measurements = DEFAULT_MEASUREMENTS[dressType]?.map(m => ({ ...m, id: createClientId('MEAS') })) || [];
+      item.measurements = getDefaultMeasurementsForDress(dressType).map(m => ({ ...m, id: createClientId('MEAS') }));
     }
 
     // Ensure at least 8 measurement boxes
@@ -1073,28 +1057,28 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
                     {activeDropdownIndex === itemIndex && (
                       <div className="absolute z-50 left-0 top-full mt-1 w-64 bg-white border border-gray-200 rounded-lg shadow-2xl overflow-visible">
                         <div className="py-1">
-                          {DRESS_HIERARCHY.map((cat, catIdx) => (
+                          {dressHierarchy.map((cat, catIdx) => (
                             <div key={catIdx} className="relative group">
                               <button
                                 type="button"
-                                onClick={() => !cat.variants && setDressTypeDirectly(itemIndex, cat.label)}
+                                onClick={() => (!cat.variants || cat.selectable) && setDressTypeDirectly(itemIndex, cat.label)}
                                 className="w-full flex items-center justify-between px-4 py-2 text-sm font-bold text-gray-700 hover:bg-indigo-50 hover:text-indigo-600 transition-colors"
                               >
                                 <span>{cat.label}</span>
-                                {cat.variants && <ChevronRight size={14} className="text-gray-400" />}
+                                {cat.variants && cat.variants.length > 0 && <ChevronRight size={14} className="text-gray-400" />}
                               </button>
 
-                              {cat.variants && (
+                              {cat.variants && cat.variants.length > 0 && (
                                 <div className="absolute left-full top-0 ml-0.5 w-48 bg-white border border-gray-200 rounded-lg shadow-xl hidden group-hover:block animate-in fade-in slide-in-from-left-2 duration-150">
                                   <div className="py-1">
                                     {cat.variants.map((v, vIdx) => (
                                       <button
                                         key={vIdx}
                                         type="button"
-                                        onClick={() => setDressTypeDirectly(itemIndex, `${cat.label} (${v})`)}
+                                        onClick={() => setDressTypeDirectly(itemIndex, v.value)}
                                         className="w-full text-left px-4 py-2 text-sm font-semibold text-gray-600 hover:bg-indigo-50 hover:text-indigo-600 transition-colors"
                                       >
-                                        {v}
+                                        {v.label}
                                       </button>
                                     ))}
                                   </div>

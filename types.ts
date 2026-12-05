@@ -16,18 +16,7 @@ export interface Measurement {
   value: string;
 }
 
-export type DressType =
-  | 'Shirt' | 'Shirt (Full Sleeve)' | 'Shirt (Half Sleeve)'
-  | 'Trouser' | 'Trouser (Official)' | 'Trouser (Denim)' | 'Trouser (Cut Model)'
-  | 'Jubba' | 'Coat' | 'Waist Coat'
-  // School Wear
-  | 'School Shirt' | 'School Trouser'
-  // Middle Eastern
-  | 'Thobe' | 'Thobe with pajama' | 'Jubba with pajama' | 'Kurta'
-  // Bottom Wear
-  | 'Elastic Trouser' | 'Elastic Shorts' | 'Band Shorts'
-  // Accessories
-  | 'Bow';
+export type DressType = string;
 
 export const DRESS_TYPES: DressType[] = [
   'Shirt', 'Shirt (Full Sleeve)', 'Shirt (Half Sleeve)',
@@ -36,6 +25,40 @@ export const DRESS_TYPES: DressType[] = [
   'Thobe', 'Kurta', 'Thobe with pajama', 'Jubba with pajama', 'Jubba',
   'Coat', 'Waist Coat', 'Elastic Trouser', 'Elastic Shorts', 'Band Shorts', 'Bow'
 ];
+
+export const DEFAULT_WORK_LOG_PRICES: Record<string, number> = {
+  'Shirt': 320,
+  'Shirt (Full Sleeve)': 360,
+  'Shirt (Half Sleeve)': 360,
+  'Trouser': 400,
+  'Trouser (Official)': 510,
+  'Trouser (Denim)': 510,
+  'Trouser (Cut Model)': 510,
+  'School Shirt': 230,
+  'School Trouser': 400,
+  'Thobe': 500,
+  'Kurta': 360,
+  'Thobe with pajama': 600,
+  'Jubba with pajama': 600,
+  'Jubba': 500,
+  'Coat': 500,
+  'Waist Coat': 230,
+  'Elastic Trouser': 400,
+  'Elastic Shorts': 230,
+  'Band Shorts': 450,
+  'Bow': 50,
+};
+
+export interface DressCatalogItem {
+  id: string;
+  tenantId: string;
+  name: string;
+  unitPrice: number;
+  sortOrder: number;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
 
 export const INVENTORY_CATEGORIES = ['Shirt', 'School Shirt', 'Trouser', 'School Trouser', 'Thobe', 'Kurta', 'Jubba', 'Coat', 'Waist Coat', 'Elastic Trouser', 'Elastic Shorts', 'Band Shorts', 'Bow', 'Others'] as const;
 export type InventoryCategory = (typeof INVENTORY_CATEGORIES)[number];
@@ -344,6 +367,36 @@ export interface BranchPieceRate {
   createdAt?: string;
 }
 
+export interface ManagerSettlementIncentiveBreakdown {
+  employeeId: string;
+  employeeName: string;
+  pieces: number;
+  rate: number;
+  amount: number;
+  byDress: Record<string, number>;
+}
+
+export interface ManagerSettlement {
+  id: string;
+  periodStart: string;
+  periodEnd: string;
+  settledAt: string;
+  workedDays: number;
+  perDayRate: number;
+  maintenanceTotal: number;
+  cutbasePieces: number;
+  cutbaseTotal: number;
+  incentivePieces: number;
+  perPieceRate: number;
+  incentiveTotal: number;
+  incentiveBreakdown: ManagerSettlementIncentiveBreakdown[];
+  grossTotal: number;
+  advancesPaid: number;
+  settlementPaid: number;
+  paymentId?: string;
+  note?: string;
+}
+
 export type EmployeeType = 'CutBase' | 'HourBase' | 'BranchEmployee';
 
 export interface Employee {
@@ -351,10 +404,12 @@ export interface Employee {
   branchId: string;
   name: string;
   phone: string;
-  type: EmployeeType; // Added type field
+  type: EmployeeType; // 'BranchEmployee' represents Branch Manager in UI & payroll
   salarySourceBranchId?: string;
   pieceRates?: Record<string, number>;
   branchPieceRateHistory?: BranchPieceRate[];
+  managerDailyRateHistory?: BranchPieceRate[];
+  managerSettlements?: ManagerSettlement[];
   workLogs: WorkLog[];
   salaryPayments: SalaryPayment[];
   joinedDate: string;

@@ -18,6 +18,7 @@ ALTER TABLE employee_attendance ENABLE ROW LEVEL SECURITY;
 ALTER TABLE suppliers ENABLE ROW LEVEL SECURITY;
 ALTER TABLE supplier_purchases ENABLE ROW LEVEL SECURITY;
 ALTER TABLE supplier_payments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE dress_catalog_items ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS tenant_branch_isolation_customers ON customers;
 CREATE POLICY tenant_branch_isolation_customers ON customers
@@ -74,3 +75,5 @@ DROP POLICY IF EXISTS tenant_branch_isolation_supplier_purchases ON supplier_pur
 CREATE POLICY tenant_branch_isolation_supplier_purchases ON supplier_purchases USING (tenant_id::text = NULLIF(current_setting('app.current_tenant_id', true), '') AND (NULLIF(current_setting('app.current_role', true), '') = 'master_admin' OR branch_id::text = NULLIF(current_setting('app.current_branch_id', true), ''))) WITH CHECK (tenant_id::text = NULLIF(current_setting('app.current_tenant_id', true), '') AND (NULLIF(current_setting('app.current_role', true), '') = 'master_admin' OR branch_id::text = NULLIF(current_setting('app.current_branch_id', true), '')));
 DROP POLICY IF EXISTS tenant_branch_isolation_supplier_payments ON supplier_payments;
 CREATE POLICY tenant_branch_isolation_supplier_payments ON supplier_payments USING (tenant_id::text = NULLIF(current_setting('app.current_tenant_id', true), '') AND (NULLIF(current_setting('app.current_role', true), '') = 'master_admin' OR branch_id::text = NULLIF(current_setting('app.current_branch_id', true), ''))) WITH CHECK (tenant_id::text = NULLIF(current_setting('app.current_tenant_id', true), '') AND (NULLIF(current_setting('app.current_role', true), '') = 'master_admin' OR branch_id::text = NULLIF(current_setting('app.current_branch_id', true), '')));
+DROP POLICY IF EXISTS tenant_isolation_dress_catalog_items ON dress_catalog_items;
+CREATE POLICY tenant_isolation_dress_catalog_items ON dress_catalog_items USING (tenant_id::text = NULLIF(current_setting('app.current_tenant_id', true), '')) WITH CHECK (tenant_id::text = NULLIF(current_setting('app.current_tenant_id', true), '') AND NULLIF(current_setting('app.current_role', true), '') = 'master_admin');

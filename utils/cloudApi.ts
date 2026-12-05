@@ -4,9 +4,11 @@ import {
   Branch,
   CurrentUser,
   Customer,
+  DressCatalogItem,
   Employee,
   EmployeeAttendance,
   Expense,
+  ManagerSettlement,
   InventoryItem,
   MaterialSale,
   Measurement,
@@ -275,6 +277,40 @@ type ApiEmployee = {
     effective_from: string;
     note?: string | null;
     created_at?: string | null;
+  }> | null;
+  manager_daily_rate_history?: Array<{
+    id?: string | null;
+    rate: number;
+    effective_from: string;
+    note?: string | null;
+    created_at?: string | null;
+  }> | null;
+  manager_settlements?: Array<{
+    id?: string | null;
+    period_start: string;
+    period_end: string;
+    settled_at: string;
+    worked_days: number;
+    per_day_rate: number | string;
+    maintenance_total: number | string;
+    cutbase_pieces: number;
+    cutbase_total: number | string;
+    incentive_pieces: number;
+    per_piece_rate: number | string;
+    incentive_total: number | string;
+    incentive_breakdown?: Array<{
+      employee_id: string;
+      employee_name: string;
+      pieces: number;
+      rate: number | string;
+      amount: number | string;
+      by_dress?: Record<string, number>;
+    }>;
+    gross_total: number | string;
+    advances_paid: number | string;
+    settlement_paid: number | string;
+    payment_id?: string | null;
+    note?: string | null;
   }> | null;
   joined_date?: string | null;
   work_logs: ApiEmployeeWorkLog[];
@@ -809,6 +845,40 @@ function toEmployee(employee: ApiEmployee): Employee {
       note: entry.note ?? undefined,
       createdAt: entry.created_at ?? undefined,
     })),
+    managerDailyRateHistory: (employee.manager_daily_rate_history ?? []).map((entry): BranchPieceRate => ({
+      id: entry.id || `MGRDAY-${entry.effective_from}-${entry.rate}`,
+      rate: Number(entry.rate),
+      effectiveFrom: entry.effective_from,
+      note: entry.note ?? undefined,
+      createdAt: entry.created_at ?? undefined,
+    })),
+    managerSettlements: (employee.manager_settlements ?? []).map((entry): ManagerSettlement => ({
+      id: entry.id || `SETTLE-${entry.period_end}`,
+      periodStart: entry.period_start,
+      periodEnd: entry.period_end,
+      settledAt: entry.settled_at,
+      workedDays: Number(entry.worked_days || 0),
+      perDayRate: Number(entry.per_day_rate || 0),
+      maintenanceTotal: Number(entry.maintenance_total || 0),
+      cutbasePieces: Number(entry.cutbase_pieces || 0),
+      cutbaseTotal: Number(entry.cutbase_total || 0),
+      incentivePieces: Number(entry.incentive_pieces || 0),
+      perPieceRate: Number(entry.per_piece_rate || 0),
+      incentiveTotal: Number(entry.incentive_total || 0),
+      incentiveBreakdown: (entry.incentive_breakdown || []).map((row) => ({
+        employeeId: row.employee_id,
+        employeeName: row.employee_name,
+        pieces: Number(row.pieces || 0),
+        rate: Number(row.rate || 0),
+        amount: Number(row.amount || 0),
+        byDress: row.by_dress || {},
+      })),
+      grossTotal: Number(entry.gross_total || 0),
+      advancesPaid: Number(entry.advances_paid || 0),
+      settlementPaid: Number(entry.settlement_paid || 0),
+      paymentId: entry.payment_id ?? undefined,
+      note: entry.note ?? undefined,
+    })),
     joinedDate: employee.joined_date ?? '',
     workLogs: employee.work_logs.map(toWorkLog),
     salaryPayments: employee.salary_payments.map(toSalaryPayment),
@@ -1156,6 +1226,40 @@ function fromEmployee(employee: Employee) {
       effective_from: entry.effectiveFrom,
       note: entry.note || null,
       created_at: toIsoDateTime(entry.createdAt || entry.effectiveFrom),
+    })),
+    manager_daily_rate_history: (employee.managerDailyRateHistory || []).map((entry) => ({
+      id: entry.id || null,
+      rate: Number(entry.rate || 0),
+      effective_from: entry.effectiveFrom,
+      note: entry.note || null,
+      created_at: toIsoDateTime(entry.createdAt || entry.effectiveFrom),
+    })),
+    manager_settlements: (employee.managerSettlements || []).map((entry) => ({
+      id: entry.id || null,
+      period_start: entry.periodStart,
+      period_end: entry.periodEnd,
+      settled_at: toIsoDateTime(entry.settledAt),
+      worked_days: Number(entry.workedDays || 0),
+      per_day_rate: Number(entry.perDayRate || 0),
+      maintenance_total: Number(entry.maintenanceTotal || 0),
+      cutbase_pieces: Number(entry.cutbasePieces || 0),
+      cutbase_total: Number(entry.cutbaseTotal || 0),
+      incentive_pieces: Number(entry.incentivePieces || 0),
+      per_piece_rate: Number(entry.perPieceRate || 0),
+      incentive_total: Number(entry.incentiveTotal || 0),
+      incentive_breakdown: (entry.incentiveBreakdown || []).map((row) => ({
+        employee_id: row.employeeId,
+        employee_name: row.employeeName,
+        pieces: Number(row.pieces || 0),
+        rate: Number(row.rate || 0),
+        amount: Number(row.amount || 0),
+        by_dress: row.byDress || {},
+      })),
+      gross_total: Number(entry.grossTotal || 0),
+      advances_paid: Number(entry.advancesPaid || 0),
+      settlement_paid: Number(entry.settlementPaid || 0),
+      payment_id: entry.paymentId || null,
+      note: entry.note || null,
     })),
     joined_date: employee.joinedDate || null,
     work_logs: (employee.workLogs || []).map((workLog) => ({
@@ -2427,6 +2531,81 @@ export async function updateCloudSupplierChequeStatus(
 
 export async function deleteCloudSupplierCheque(token: string, chequeId: string): Promise<void> {
   await apiRequest<void>(`/suppliers/cheques/${encodeURIComponent(chequeId)}`, {
+    method: 'DELETE',
+    headers: jsonHeaders(token),
+  });
+}
+
+
+type ApiDressCatalogItem = {
+  id: string;
+  tenant_id: string;
+  name: string;
+  unit_price: number | string;
+  sort_order: number;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+};
+
+function toDressCatalogItem(apiItem: ApiDressCatalogItem): DressCatalogItem {
+  return {
+    id: apiItem.id,
+    tenantId: apiItem.tenant_id,
+    name: apiItem.name,
+    unitPrice: Number(apiItem.unit_price || 0),
+    sortOrder: Number(apiItem.sort_order || 0),
+    isActive: Boolean(apiItem.is_active),
+    createdAt: apiItem.created_at,
+    updatedAt: apiItem.updated_at,
+  };
+}
+
+export async function fetchCloudDressPrices(token: string, includeInactive = false): Promise<DressCatalogItem[]> {
+  const query = includeInactive ? '?include_inactive=true' : '';
+  const response = await apiRequest<ApiDressCatalogItem[]>(`/dress-prices${query}`, {
+    headers: jsonHeaders(token),
+  });
+  return response.map(toDressCatalogItem);
+}
+
+export async function createCloudDressPrice(
+  token: string,
+  payload: { name: string; unitPrice: number; sortOrder?: number; isActive?: boolean },
+): Promise<DressCatalogItem> {
+  const response = await apiRequest<ApiDressCatalogItem>('/dress-prices', {
+    method: 'POST',
+    headers: jsonHeaders(token),
+    body: JSON.stringify({
+      name: payload.name,
+      unit_price: payload.unitPrice,
+      sort_order: payload.sortOrder ?? null,
+      is_active: payload.isActive ?? true,
+    }),
+  });
+  return toDressCatalogItem(response);
+}
+
+export async function updateCloudDressPrice(
+  token: string,
+  itemId: string,
+  payload: { name?: string; unitPrice?: number; sortOrder?: number; isActive?: boolean },
+): Promise<DressCatalogItem> {
+  const response = await apiRequest<ApiDressCatalogItem>(`/dress-prices/${encodeURIComponent(itemId)}`, {
+    method: 'PUT',
+    headers: jsonHeaders(token),
+    body: JSON.stringify({
+      name: payload.name,
+      unit_price: payload.unitPrice,
+      sort_order: payload.sortOrder,
+      is_active: payload.isActive,
+    }),
+  });
+  return toDressCatalogItem(response);
+}
+
+export async function deleteCloudDressPrice(token: string, itemId: string): Promise<void> {
+  await apiRequest<void>(`/dress-prices/${encodeURIComponent(itemId)}`, {
     method: 'DELETE',
     headers: jsonHeaders(token),
   });

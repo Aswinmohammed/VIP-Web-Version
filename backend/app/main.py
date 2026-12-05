@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from backend.app.api.router import api_router
 from backend.app.core.config import get_settings
 from backend.app.database import SessionLocal, engine, get_db
-from backend.app.models import Base, EmployeeAttendance, OrderStatus, SmsCampaign, SmsLog, SmsSettings, SmsTemplate, SupplierCheque
+from backend.app.models import Base, DressCatalogItem, EmployeeAttendance, OrderStatus, SmsCampaign, SmsLog, SmsSettings, SmsTemplate, SupplierCheque
 from backend.app.services.files import save_json_backup, save_pdf_export
 from backend.app.services.sms import process_sms_queue
 from backend.app.dependencies import AuthenticatedActor, get_current_actor
@@ -195,6 +195,8 @@ def ensure_employee_salary_columns() -> None:
         "ALTER TABLE employees ADD COLUMN IF NOT EXISTS salary_source_branch_id UUID",
         "ALTER TABLE employees ADD COLUMN IF NOT EXISTS piece_rates JSON",
         "ALTER TABLE employees ADD COLUMN IF NOT EXISTS branch_piece_rate_history JSON",
+        "ALTER TABLE employees ADD COLUMN IF NOT EXISTS manager_daily_rate_history JSON",
+        "ALTER TABLE employees ADD COLUMN IF NOT EXISTS manager_settlements JSON",
     ]
 
     if _table_exists(inspector, "employee_work_logs"):
@@ -221,6 +223,33 @@ def ensure_employee_salary_columns() -> None:
 
 def ensure_employee_attendance_support() -> None:
     Base.metadata.create_all(bind=engine, tables=[EmployeeAttendance.__table__])
+
+
+def ensure_dress_catalog_support() -> None:
+    try:
+        DressCatalogItem.__table__.create(bind=engine, checkfirst=True)
+        if engine.dialect.name == "postgresql":
+            with engine.begin() as connection:
+                connection.execute(text("ALTER TABLE dress_catalog_items ENABLE ROW LEVEL SECURITY"))
+                connection.execute(text("DROP POLICY IF EXISTS tenant_isolation_dress_catalog_items ON dress_catalog_items"))
+                connection.execute(
+                    text(
+                        """
+                        CREATE POLICY tenant_isolation_dress_catalog_items ON dress_catalog_items
+                            USING (tenant_id::text = NULLIF(current_setting('app.current_tenant_id', true), ''))
+                            WITH CHECK (
+                                tenant_id::text = NULLIF(current_setting('app.current_tenant_id', true), '')
+                                AND NULLIF(current_setting('app.current_role', true), '') = 'master_admin'
+                            )
+                        """
+                    )
+                )
+        from backend.app.api.routers.dress_prices import seed_missing_dress_catalog_for_all_tenants
+
+        with SessionLocal() as db:
+            seed_missing_dress_catalog_for_all_tenants(db)
+    except Exception as e:
+        print(f"[startup] Dress catalog support warning: {e}")
 
 
 def ensure_supplier_cheques_support() -> None:
@@ -928,6 +957,7 @@ async def lifespan(_: FastAPI):
     ensure_order_sub_name_columns()
     ensure_employee_salary_columns()
     ensure_employee_attendance_support()
+    ensure_dress_catalog_support()
     ensure_supplier_cheques_support()
     ensure_master_admin_rls_visibility()
     normalize_order_status_data()

@@ -41,12 +41,12 @@ def _serialize_json_value(value: object) -> object:
     return value
 
 
-def _normalize_branch_piece_rate_history(branch_piece_rate_history: list[object] | None) -> list[dict[str, object]]:
-    if not branch_piece_rate_history:
+def _normalize_rate_history(history: list[object] | None) -> list[dict[str, object]]:
+    if not history:
         return []
 
     normalized: list[dict[str, object]] = []
-    for entry in branch_piece_rate_history:
+    for entry in history:
         normalized.append(
             {
                 "id": getattr(entry, "id", None),
@@ -54,6 +54,52 @@ def _normalize_branch_piece_rate_history(branch_piece_rate_history: list[object]
                 "effective_from": _serialize_json_value(getattr(entry, "effective_from", None)),
                 "note": getattr(entry, "note", None),
                 "created_at": _serialize_json_value(getattr(entry, "created_at", None)),
+            }
+        )
+    return normalized
+
+
+_normalize_branch_piece_rate_history = _normalize_rate_history
+
+
+def _normalize_manager_settlements(settlements: list[object] | None) -> list[dict[str, object]]:
+    if not settlements:
+        return []
+
+    normalized: list[dict[str, object]] = []
+    for entry in settlements:
+        breakdown_raw = getattr(entry, "incentive_breakdown", None) or []
+        breakdown = [
+            {
+                "employee_id": getattr(row, "employee_id", ""),
+                "employee_name": getattr(row, "employee_name", ""),
+                "pieces": int(getattr(row, "pieces", 0) or 0),
+                "rate": float(getattr(row, "rate", 0) or 0),
+                "amount": float(getattr(row, "amount", 0) or 0),
+                "by_dress": {k: int(v) for k, v in (getattr(row, "by_dress", None) or {}).items()},
+            }
+            for row in breakdown_raw
+        ]
+        normalized.append(
+            {
+                "id": getattr(entry, "id", None),
+                "period_start": _serialize_json_value(getattr(entry, "period_start", None)),
+                "period_end": _serialize_json_value(getattr(entry, "period_end", None)),
+                "settled_at": _serialize_json_value(getattr(entry, "settled_at", None)),
+                "worked_days": int(getattr(entry, "worked_days", 0) or 0),
+                "per_day_rate": float(getattr(entry, "per_day_rate", 0) or 0),
+                "maintenance_total": float(getattr(entry, "maintenance_total", 0) or 0),
+                "cutbase_pieces": int(getattr(entry, "cutbase_pieces", 0) or 0),
+                "cutbase_total": float(getattr(entry, "cutbase_total", 0) or 0),
+                "incentive_pieces": int(getattr(entry, "incentive_pieces", 0) or 0),
+                "per_piece_rate": float(getattr(entry, "per_piece_rate", 0) or 0),
+                "incentive_total": float(getattr(entry, "incentive_total", 0) or 0),
+                "incentive_breakdown": breakdown,
+                "gross_total": float(getattr(entry, "gross_total", 0) or 0),
+                "advances_paid": float(getattr(entry, "advances_paid", 0) or 0),
+                "settlement_paid": float(getattr(entry, "settlement_paid", 0) or 0),
+                "payment_id": getattr(entry, "payment_id", None),
+                "note": getattr(entry, "note", None),
             }
         )
     return normalized
@@ -354,7 +400,9 @@ def create_employee(
         type=payload.type,
         salary_source_branch_id=payload.salary_source_branch_id,
         piece_rates=_normalize_piece_rates(payload.piece_rates),
-        branch_piece_rate_history=_normalize_branch_piece_rate_history(payload.branch_piece_rate_history),
+        branch_piece_rate_history=_normalize_rate_history(payload.branch_piece_rate_history),
+        manager_daily_rate_history=_normalize_rate_history(payload.manager_daily_rate_history),
+        manager_settlements=_normalize_manager_settlements(payload.manager_settlements),
         joined_date=payload.joined_date,
     )
     db.add(employee)
@@ -383,7 +431,9 @@ def update_employee(
     employee.type = payload.type
     employee.salary_source_branch_id = payload.salary_source_branch_id
     employee.piece_rates = _normalize_piece_rates(payload.piece_rates)
-    employee.branch_piece_rate_history = _normalize_branch_piece_rate_history(payload.branch_piece_rate_history)
+    employee.branch_piece_rate_history = _normalize_rate_history(payload.branch_piece_rate_history)
+    employee.manager_daily_rate_history = _normalize_rate_history(payload.manager_daily_rate_history)
+    employee.manager_settlements = _normalize_manager_settlements(payload.manager_settlements)
     employee.joined_date = payload.joined_date
     _replace_employee_children(db, actor, employee, payload)
     db.commit()
@@ -687,6 +737,7 @@ def clear_employee_details(
             EmployeeSalaryPayment.tenant_id == actor.tenant_id,
         )
     )
+    employee.manager_settlements = []
     db.commit()
 
 

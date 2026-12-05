@@ -567,6 +567,62 @@ class BranchPieceRateInput(BaseModel):
         return _parse_flexible_datetime(value)
 
 
+class ManagerSettlementIncentiveBreakdown(BaseModel):
+    employee_id: str
+    employee_name: str
+    pieces: int = 0
+    rate: Decimal = Field(default=Decimal("0.00"), ge=0)
+    amount: Decimal = Field(default=Decimal("0.00"), ge=0)
+    by_dress: dict[str, int] = Field(default_factory=dict)
+
+
+class ManagerSettlementInput(BaseModel):
+    id: str | None = None
+    period_start: date
+    period_end: date
+    settled_at: datetime
+    worked_days: int = Field(default=0, ge=0)
+    per_day_rate: Decimal = Field(default=Decimal("0.00"), ge=0)
+    maintenance_total: Decimal = Field(default=Decimal("0.00"), ge=0)
+    cutbase_pieces: int = Field(default=0, ge=0)
+    cutbase_total: Decimal = Field(default=Decimal("0.00"), ge=0)
+    incentive_pieces: int = Field(default=0, ge=0)
+    per_piece_rate: Decimal = Field(default=Decimal("0.00"), ge=0)
+    incentive_total: Decimal = Field(default=Decimal("0.00"), ge=0)
+    incentive_breakdown: list[ManagerSettlementIncentiveBreakdown] = Field(default_factory=list)
+    gross_total: Decimal = Field(default=Decimal("0.00"), ge=0)
+    advances_paid: Decimal = Field(default=Decimal("0.00"), ge=0)
+    settlement_paid: Decimal = Field(default=Decimal("0.00"), ge=0)
+    payment_id: str | None = None
+    note: str | None = None
+
+    @field_validator("settled_at", mode="before")
+    @classmethod
+    def _normalize_settled_at(cls, value: object) -> object:
+        return _parse_flexible_datetime(value)
+
+
+class ManagerSettlementRead(ORMModel):
+    id: str | None = None
+    period_start: date
+    period_end: date
+    settled_at: datetime
+    worked_days: int = 0
+    per_day_rate: Decimal = Decimal("0.00")
+    maintenance_total: Decimal = Decimal("0.00")
+    cutbase_pieces: int = 0
+    cutbase_total: Decimal = Decimal("0.00")
+    incentive_pieces: int = 0
+    per_piece_rate: Decimal = Decimal("0.00")
+    incentive_total: Decimal = Decimal("0.00")
+    incentive_breakdown: list[ManagerSettlementIncentiveBreakdown] = Field(default_factory=list)
+    gross_total: Decimal = Decimal("0.00")
+    advances_paid: Decimal = Decimal("0.00")
+    settlement_paid: Decimal = Decimal("0.00")
+    payment_id: str | None = None
+    note: str | None = None
+
+
 class EmployeeCreate(BaseModel):
     branch_id: uuid.UUID | None = None
     name: str = Field(min_length=1, max_length=255)
@@ -575,6 +631,8 @@ class EmployeeCreate(BaseModel):
     salary_source_branch_id: uuid.UUID | None = None
     piece_rates: dict[str, Decimal] | None = None
     branch_piece_rate_history: list[BranchPieceRateInput] = Field(default_factory=list)
+    manager_daily_rate_history: list[BranchPieceRateInput] = Field(default_factory=list)
+    manager_settlements: list[ManagerSettlementInput] = Field(default_factory=list)
     joined_date: date | None = None
     work_logs: list[EmployeeWorkLogInput] = Field(default_factory=list)
     salary_payments: list[EmployeeSalaryPaymentInput] = Field(default_factory=list)
@@ -625,11 +683,14 @@ class EmployeeRead(ORMModel):
     salary_source_branch_id: uuid.UUID | None
     piece_rates: dict[str, Decimal] | None = None
     branch_piece_rate_history: list[BranchPieceRateRead] = Field(default_factory=list)
+    manager_daily_rate_history: list[BranchPieceRateRead] = Field(default_factory=list)
+    manager_settlements: list[ManagerSettlementRead] = Field(default_factory=list)
     joined_date: date | None
+    created_at: datetime | None = None
     work_logs: list[EmployeeWorkLogRead]
     salary_payments: list[EmployeeSalaryPaymentRead]
 
-    @field_validator("branch_piece_rate_history", mode="before")
+    @field_validator("branch_piece_rate_history", "manager_daily_rate_history", "manager_settlements", mode="before")
     @classmethod
     def _normalize_branch_piece_rate_history(cls, value: object) -> list[object]:
         return [] if value is None else value
@@ -996,3 +1057,46 @@ class SmsDeliveryWebhookPayload(BaseModel):
     provider_message_id: str
     status: str
     error_message: str | None = None
+
+
+class DressCatalogBase(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    unit_price: Decimal = Field(default=Decimal("0.00"), ge=0)
+    sort_order: int = Field(default=0, ge=0)
+    is_active: bool = True
+
+    @field_validator("name")
+    @classmethod
+    def _strip_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Dress name is required")
+        return cleaned
+
+
+class DressCatalogCreate(DressCatalogBase):
+    sort_order: int | None = Field(default=None, ge=0)
+
+
+class DressCatalogUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    unit_price: Decimal | None = Field(default=None, ge=0)
+    sort_order: int | None = Field(default=None, ge=0)
+    is_active: bool | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _strip_optional_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Dress name cannot be blank")
+        return cleaned
+
+
+class DressCatalogRead(DressCatalogBase, ORMModel):
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    created_at: datetime
+    updated_at: datetime

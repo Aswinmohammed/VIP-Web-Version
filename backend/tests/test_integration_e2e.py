@@ -364,24 +364,42 @@ def test_e2e_order_inventory_collection_invoice_and_reports(integration_env):
     assert s == 200
     assert Decimal(str(json.loads(body)[0]["quantity"])) == Decimal("15")
 
-    # 5. Collection tracking + over-collection guard
+    # 5. Payment + delivery handover tracking + over-delivery guard
     order_item_id = order["items"][0]["id"]
     s, _, body = client.post(
-        f"/api/v1/orders/{order['id']}/collections",
+        f"/api/v1/orders/{order['id']}/payments",
+        headers=akk_headers,
+        json_body={"amount": 1000, "payment_date": "2026-12-05", "method": "Cash", "sub_name": "Samly"},
+    )
+    assert s == 201, body.decode()
+    payment = json.loads(body)
+
+    s, _, body = client.post(
+        f"/api/v1/orders/{order['id']}/deliveries",
         headers=akk_headers,
         json_body={
+            "initiating_payment_id": payment["id"],
+            "sub_name": "Ahmed",
             "received_by": "Samly",
+            "balance_responsible_sub_name": "Ahmed",
             "items": [{"order_item_id": order_item_id, "quantity": 1}],
-            "payments": [{"amount": 1000, "payment_date": "2026-12-05", "method": "Cash", "payer_name": "Samly"}],
+            "payment_allocations": [{"payment_id": payment["id"], "amount": 1000}],
         },
     )
     assert s == 201, body.decode()
 
-    # Requesting 2 more when only 1 uncollected remains -> 409 Conflict
+    # Requesting 2 more when only 1 undelivered remains -> 409 Conflict
     s, _, _ = client.post(
-        f"/api/v1/orders/{order['id']}/collections",
+        f"/api/v1/orders/{order['id']}/deliveries",
         headers=akk_headers,
-        json_body={"received_by": "Samly", "items": [{"order_item_id": order_item_id, "quantity": 2}]},
+        json_body={
+            "initiating_payment_id": payment["id"],
+            "sub_name": "Ahmed",
+            "received_by": "Samly",
+            "balance_responsible_sub_name": "Ahmed",
+            "items": [{"order_item_id": order_item_id, "quantity": 2}],
+            "payment_allocations": [{"payment_id": payment["id"], "amount": 500}],
+        },
     )
     assert s == 409
 
@@ -832,3 +850,453 @@ def test_e2e_employee_attendance_and_payroll(integration_env):
     emp_after = json.loads(body)[0]
     assert emp_after["work_logs"] == []
     assert emp_after["salary_payments"] == []
+
+
+def test_e2e_dress_price_control_and_branch_employee_rate(integration_env):
+    client, seed = integration_env
+    master_headers, _ = _login(client, "admin")
+    akk_headers, _ = _login(client, "akk_admin")
+
+    # 1. Both branch_admin and master_admin can read seeded default dress catalog
+    s, _, body = client.get("/api/v1/dress-prices", headers=akk_headers)
+    assert s == 200, body.decode()
+    seeded = json.loads(body)
+    assert len(seeded) == 20
+    by_name = {item["name"]: Decimal(str(item["unit_price"])) for item in seeded}
+    assert by_name["Shirt (Full Sleeve)"] == Decimal("360.00")
+    assert by_name["Bow"] == Decimal("50.00")
+
+    # 2. branch_admin is forbidden from mutating Price Control items
+    s, _, _ = client.post(
+        "/api/v1/dress-prices",
+        headers=akk_headers,
+        json_body={"name": "Safari Suit", "unit_price": 950},
+    )
+    assert s == 403
+
+    # 3. master_admin adds new dress + price, rejects case-insensitive duplicate, updates, and deletes
+    s, _, body = client.post(
+        "/api/v1/dress-prices",
+        headers=master_headers,
+        json_body={"name": "Safari Suit", "unit_price": 950},
+    )
+    assert s == 201, body.decode()
+    created_dress = json.loads(body)
+    assert created_dress["name"] == "Safari Suit"
+    assert Decimal(str(created_dress["unit_price"])) == Decimal("950.00")
+
+    s, _, _ = client.post(
+        "/api/v1/dress-prices",
+        headers=master_headers,
+        json_body={"name": "safari suit", "unit_price": 999},
+    )
+    assert s == 409
+
+    s, _, body = client.put(
+        f"/api/v1/dress-prices/{created_dress['id']}",
+        headers=master_headers,
+        json_body={"name": "Safari Suit (Deluxe)", "unit_price": 1050},
+    )
+    assert s == 200, body.decode()
+    updated_dress = json.loads(body)
+    assert updated_dress["name"] == "Safari Suit (Deluxe)"
+    assert Decimal(str(updated_dress["unit_price"])) == Decimal("1050.00")
+
+    s, _, _ = client.delete(f"/api/v1/dress-prices/{created_dress['id']}", headers=master_headers)
+    assert s == 204
+
+    # 4. BranchEmployee can be created without an initial rate and updated with Per Piece Amount by master_admin
+    s, _, body = client.post(
+        "/api/v1/employees",
+        headers=akk_headers,
+        json_body={
+            "branch_id": seed["akk_branch_id"],
+            "name": "Branch Piece Worker",
+            "phone": "0775556666",
+            "type": "BranchEmployee",
+            "salary_source_branch_id": seed["akk_branch_id"],
+            "branch_piece_rate_history": [],
+            "joined_date": "2026-12-06",
+            "work_logs": [],
+            "salary_payments": [],
+        },
+    )
+    assert s == 201, body.decode()
+    b_emp = json.loads(body)
+
+    s, _, body = client.put(
+        f"/api/v1/employees/{b_emp['id']}",
+        headers=master_headers,
+        json_body={
+            "branch_id": seed["akk_branch_id"],
+            "name": "Branch Piece Worker",
+            "phone": "0775556666",
+            "type": "BranchEmployee",
+            "salary_source_branch_id": seed["akk_branch_id"],
+            "branch_piece_rate_history": [
+                {"id": "BRRATE-1", "rate": 175, "effective_from": "2026-12-06", "note": "Updated by Price Control"}
+            ],
+            "manager_daily_rate_history": [
+                {"id": "MDRATE-1", "rate": 1000, "effective_from": "2026-12-06", "note": "Per Day Rate"}
+            ],
+            "manager_settlements": [
+                {
+                    "id": "SETTLE-1",
+                    "period_start": "2026-12-01",
+                    "period_end": "2026-12-06",
+                    "settled_at": "2026-12-06T18:00:00Z",
+                    "worked_days": 4,
+                    "per_day_rate": 1000,
+                    "maintenance_total": 4000,
+                    "cutbase_pieces": 10,
+                    "cutbase_total": 2900,
+                    "incentive_pieces": 73,
+                    "per_piece_rate": 50,
+                    "incentive_total": 3650,
+                    "incentive_breakdown": [
+                        {"employee_id": "EMP-1", "employee_name": "CutBase 1", "pieces": 73, "amount": 3650}
+                    ],
+                    "gross_total": 10550,
+                    "advances_paid": 0,
+                    "settlement_paid": 10550,
+                    "note": "Weekly Salary Paid",
+                }
+            ],
+            "joined_date": "2026-12-06",
+            "work_logs": [],
+            "salary_payments": [],
+        },
+    )
+    assert s == 200, body.decode()
+    updated_mgr = json.loads(body)
+    assert Decimal(str(updated_mgr["branch_piece_rate_history"][0]["rate"])) == Decimal("175")
+    assert Decimal(str(updated_mgr["manager_daily_rate_history"][0]["rate"])) == Decimal("1000")
+    assert len(updated_mgr["manager_settlements"]) == 1
+    assert Decimal(str(updated_mgr["manager_settlements"][0]["gross_total"])) == Decimal("10550")
+    assert updated_mgr["manager_settlements"][0]["incentive_breakdown"][0]["employee_name"] == "CutBase 1"
+
+    # 5. clear-details resets manager_settlements as well as work logs and salary payments
+    s, _, body = client.delete(
+        f"/api/v1/employees/{b_emp['id']}/clear-details",
+        headers=master_headers,
+    )
+    assert s == 204, body.decode()
+    s, _, body = client.get("/api/v1/employees", headers=master_headers)
+    assert s == 200, body.decode()
+    cleared_mgr = next(item for item in json.loads(body) if item["id"] == b_emp["id"])
+    assert cleared_mgr["manager_settlements"] == []
+
+
+def test_e2e_branch_manager_3part_salary_and_weekly_renewal(integration_env):
+    client, seed = integration_env
+    master_headers, _ = _login(client, "admin")
+    akk_headers, _ = _login(client, "akk_admin")
+    kmn_branch_id = seed["hub_branch_id"]
+    akk_branch_id = seed["akk_branch_id"]
+
+    # 1. Create a Branch Manager and 3 CutBase staff in Kalmunai + 1 CutBase staff in Akkaraipattu
+    s, _, body = client.post(
+        "/api/v1/employees",
+        headers=master_headers,
+        json_body={
+            "branch_id": kmn_branch_id,
+            "name": "Kalmunai Branch Manager",
+            "phone": "0771002000",
+            "type": "BranchEmployee",
+            "salary_source_branch_id": kmn_branch_id,
+            "branch_piece_rate_history": [],
+            "manager_daily_rate_history": [],
+            "manager_settlements": [],
+            "joined_date": "2026-12-01",
+            "work_logs": [],
+            "salary_payments": [],
+        },
+    )
+    assert s == 201, body.decode()
+    manager = json.loads(body)
+
+    cutbase_ids: list[str] = []
+    for name, phone in [
+        ("Sajan CutBase", "0771002001"),
+        ("Asfak CutBase", "0771002002"),
+        ("Askar CutBase", "0771002003"),
+    ]:
+        s, _, body = client.post(
+            "/api/v1/employees",
+            headers=master_headers,
+            json_body={
+                "branch_id": kmn_branch_id,
+                "name": name,
+                "phone": phone,
+                "type": "CutBase",
+                "joined_date": "2026-12-01",
+                "work_logs": [],
+                "salary_payments": [],
+            },
+        )
+        assert s == 201, body.decode()
+        cutbase_ids.append(json.loads(body)["id"])
+
+    s, _, body = client.post(
+        "/api/v1/employees",
+        headers=akk_headers,
+        json_body={
+            "branch_id": akk_branch_id,
+            "name": "Other Branch CutBase",
+            "phone": "0771002099",
+            "type": "CutBase",
+            "joined_date": "2026-12-01",
+            "work_logs": [],
+            "salary_payments": [],
+        },
+    )
+    assert s == 201, body.decode()
+    other_cutbase_id = json.loads(body)["id"]
+
+    # 2. Master Admin configures Per Day Amount (1000) and Per Piece Incentive (50)
+    s, _, body = client.put(
+        f"/api/v1/employees/{manager['id']}",
+        headers=master_headers,
+        json_body={
+            "branch_id": kmn_branch_id,
+            "name": manager["name"],
+            "phone": manager["phone"],
+            "type": "BranchEmployee",
+            "salary_source_branch_id": kmn_branch_id,
+            "manager_daily_rate_history": [
+                {"id": "MDR-1", "rate": 1000, "effective_from": "2026-12-01", "note": "Daily Maintenance"}
+            ],
+            "branch_piece_rate_history": [
+                {"id": "BPR-1", "rate": 50, "effective_from": "2026-12-01", "note": "Per Piece Incentive"}
+            ],
+            "manager_settlements": [],
+            "joined_date": "2026-12-01",
+            "work_logs": [],
+            "salary_payments": [],
+        },
+    )
+    assert s == 200, body.decode()
+
+    # 3. Log (01) Worked Days (4 x 1000 = 4000) & (02) Own CutBase (2900)
+    for work_payload in [
+        {
+            "dress_type": "Worked Day (Maintenance)",
+            "quantity": 4,
+            "unit_price": 1000,
+            "total_amount": 4000,
+            "work_date": "2026-12-02",
+            "recorded_at": "2026-12-02T10:00:00Z",
+        },
+        {
+            "dress_type": "Shirt (Full Sleeve)",
+            "quantity": 4,
+            "unit_price": 360,
+            "total_amount": 1440,
+            "work_date": "2026-12-03",
+            "recorded_at": "2026-12-03T11:00:00Z",
+        },
+        {
+            "dress_type": "Trouser (Official)",
+            "quantity": 2,
+            "unit_price": 510,
+            "total_amount": 1020,
+            "work_date": "2026-12-03",
+            "recorded_at": "2026-12-03T12:00:00Z",
+        },
+        {
+            "dress_type": "School",
+            "quantity": 4,
+            "unit_price": 110,
+            "total_amount": 440,
+            "work_date": "2026-12-04",
+            "recorded_at": "2026-12-04T09:00:00Z",
+        },
+    ]:
+        s, _, body = client.post(
+            f"/api/v1/employees/{manager['id']}/work-logs",
+            headers=master_headers,
+            json_body=work_payload,
+        )
+        assert s == 201, body.decode()
+
+    # 4. Log (03) Kalmunai CutBase work: 9 + 32 + 32 = 73 pcs (plus Akkaraipattu CutBase ignored)
+    for emp_id, qty in zip(cutbase_ids, [9, 32, 32], strict=True):
+        s, _, body = client.post(
+            f"/api/v1/employees/{emp_id}/work-logs",
+            headers=master_headers,
+            json_body={
+                "dress_type": "Shirt",
+                "quantity": qty,
+                "unit_price": 320,
+                "total_amount": qty * 320,
+                "work_date": "2026-12-04",
+                "recorded_at": "2026-12-04T14:00:00Z",
+            },
+        )
+        assert s == 201, body.decode()
+
+    s, _, body = client.post(
+        f"/api/v1/employees/{other_cutbase_id}/work-logs",
+        headers=akk_headers,
+        json_body={
+            "dress_type": "Shirt",
+            "quantity": 10,
+            "unit_price": 320,
+            "total_amount": 3200,
+            "work_date": "2026-12-04",
+            "recorded_at": "2026-12-04T15:00:00Z",
+        },
+    )
+    assert s == 201, body.decode()
+
+    # 5. Record mid-week advance Rs. 1000, then Pay & Renew Week for remaining Rs. 9550
+    s, _, body = client.post(
+        f"/api/v1/employees/{manager['id']}/salary-payments",
+        headers=master_headers,
+        json_body={
+            "amount": 1000,
+            "payment_date": "2026-12-04",
+            "recorded_at": "2026-12-04T16:00:00Z",
+            "note": "Mid-week advance",
+        },
+    )
+    assert s == 201, body.decode()
+
+    settled_at = "2026-12-05T18:00:00Z"
+    s, _, body = client.post(
+        f"/api/v1/employees/{manager['id']}/salary-payments",
+        headers=master_headers,
+        json_body={
+            "amount": 9550,
+            "payment_date": "2026-12-05",
+            "recorded_at": settled_at,
+            "note": "Weekly Salary Paid",
+        },
+    )
+    assert s == 201, body.decode()
+    settle_payment = json.loads(body)
+
+    # Fetch current manager snapshot and save Weekly Settlement renewal
+    s, _, body = client.get("/api/v1/employees", headers=master_headers)
+    assert s == 200, body.decode()
+    mgr_before_renew = next(item for item in json.loads(body) if item["id"] == manager["id"])
+    s, _, body = client.put(
+        f"/api/v1/employees/{manager['id']}",
+        headers=master_headers,
+        json_body={
+            "branch_id": kmn_branch_id,
+            "name": mgr_before_renew["name"],
+            "phone": mgr_before_renew["phone"],
+            "type": "BranchEmployee",
+            "salary_source_branch_id": kmn_branch_id,
+            "branch_piece_rate_history": mgr_before_renew["branch_piece_rate_history"],
+            "manager_daily_rate_history": mgr_before_renew["manager_daily_rate_history"],
+            "manager_settlements": [
+                {
+                    "id": "SETTLE-WK1",
+                    "period_start": "2026-12-01",
+                    "period_end": "2026-12-05",
+                    "settled_at": settled_at,
+                    "worked_days": 4,
+                    "per_day_rate": 1000,
+                    "maintenance_total": 4000,
+                    "cutbase_pieces": 10,
+                    "cutbase_total": 2900,
+                    "incentive_pieces": 73,
+                    "per_piece_rate": 50,
+                    "incentive_total": 3650,
+                    "incentive_breakdown": [
+                        {"employee_id": cutbase_ids[0], "employee_name": "Sajan CutBase", "pieces": 9, "amount": 450},
+                        {"employee_id": cutbase_ids[1], "employee_name": "Asfak CutBase", "pieces": 32, "amount": 1600},
+                        {"employee_id": cutbase_ids[2], "employee_name": "Askar CutBase", "pieces": 32, "amount": 1600},
+                    ],
+                    "gross_total": 10550,
+                    "advances_paid": 1000,
+                    "settlement_paid": 9550,
+                    "payment_id": settle_payment["id"],
+                    "note": "Weekly Salary Paid",
+                }
+            ],
+            "joined_date": "2026-12-01",
+            "work_logs": mgr_before_renew["work_logs"],
+            "salary_payments": mgr_before_renew["salary_payments"],
+        },
+    )
+    assert s == 200, body.decode()
+    renewed_mgr = json.loads(body)
+    assert len(renewed_mgr["manager_settlements"]) == 1
+    assert Decimal(str(renewed_mgr["manager_settlements"][0]["gross_total"])) == Decimal("10550")
+
+    # 6. Post-settlement work (next week) persists cleanly without touching Week-1 CutBase logs
+    s, _, body = client.post(
+        f"/api/v1/employees/{cutbase_ids[0]}/work-logs",
+        headers=master_headers,
+        json_body={
+            "dress_type": "Shirt",
+            "quantity": 3,
+            "unit_price": 320,
+            "total_amount": 960,
+            "work_date": "2026-12-06",
+            "recorded_at": "2026-12-06T09:00:00Z",
+        },
+    )
+    assert s == 201, body.decode()
+
+    s, _, body = client.get("/api/v1/employees", headers=master_headers)
+    assert s == 200, body.decode()
+    all_emps = {item["id"]: item for item in json.loads(body)}
+    assert len(all_emps[cutbase_ids[0]]["work_logs"]) == 2
+    assert len(all_emps[cutbase_ids[1]]["work_logs"]) == 1
+    assert len(all_emps[manager["id"]]["manager_settlements"]) == 1
+
+
+def test_alembic_single_head_and_dress_catalog_rls_safe_for_branch_admin(integration_env):
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+    from sqlalchemy import select
+    from backend.app.database import get_db
+    from backend.app.models import DressCatalogItem
+
+    alembic_cfg = Config("alembic.ini")
+    script = ScriptDirectory.from_config(alembic_cfg)
+    assert script.get_heads() == ["0008_branch_manager_salary"]
+
+    client, _ = integration_env
+    override_get_db = client.app.dependency_overrides[get_db]
+
+    # Clear dress_catalog_items in the isolated test DB to simulate an unseeded tenant
+    db_gen = override_get_db()
+    db = next(db_gen)
+    try:
+        for row in db.scalars(select(DressCatalogItem)).all():
+            db.delete(row)
+        db.commit()
+    finally:
+        db_gen.close()
+
+    akk_headers, _ = _login(client, "akk_admin")
+    s, _, body = client.get("/api/v1/dress-prices", headers=akk_headers)
+    assert s == 200, body.decode()
+    fallback_items = json.loads(body)
+    assert len(fallback_items) == 20
+
+    # Verify non-master read did not write rows under branch_admin session (RLS-safe)
+    db_gen2 = override_get_db()
+    db2 = next(db_gen2)
+    try:
+        assert len(list(db2.scalars(select(DressCatalogItem)).all())) == 0
+    finally:
+        db_gen2.close()
+
+    # Master Admin login / read seeds the 20 defaults cleanly
+    master_headers, _ = _login(client, "admin")
+    s, _, body = client.get("/api/v1/dress-prices", headers=master_headers)
+    assert s == 200, body.decode()
+    assert len(json.loads(body)) == 20
+
+    db_gen3 = override_get_db()
+    db3 = next(db_gen3)
+    try:
+        assert len(list(db3.scalars(select(DressCatalogItem)).all())) == 20
+    finally:
+        db_gen3.close()

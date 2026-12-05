@@ -1,8 +1,15 @@
 import React, { useContext, useEffect, useMemo, useState } from 'react';
 import { AppContext } from '../context/AppContext';
-import { ACCESS_AREAS, AccessArea, Branch, ORDER_ACTIONS, OrderAction, TenantUser } from '../types';
+import { ACCESS_AREAS, AccessArea, Branch, BranchPieceRate, DressCatalogItem, Employee, ORDER_ACTIONS, OrderAction, TenantUser } from '../types';
 import { createCloudBranch, createCloudUser, deleteCloudBranch, deleteCloudUser, fetchCloudUsers, updateCloudBranch, updateCloudUser } from '../utils/cloudApi';
-import { Building2, Loader2, Pencil, PlusCircle, Shield, Trash2, UserCog, Users } from 'lucide-react';
+import {
+  getBranchEmployeeRateForDate,
+  getManagerDailyRateForDate,
+  getSortedBranchRateHistory,
+  getSortedManagerDailyRateHistory,
+  recalculateBranchManagerWorkedDayLogs,
+} from '../utils/branchRateUtils';
+import { Building2, Check, Coins, Loader2, Pencil, PlusCircle, Shield, Trash2, UserCog, Users, X } from 'lucide-react';
 
 const emptyBranchForm = {
   code: '',
@@ -25,6 +32,7 @@ const emptyUserForm = {
 
 const UserManagement: React.FC = () => {
   const context = useContext(AppContext);
+  const today = new Date().toISOString().split('T')[0];
   const [users, setUsers] = useState<TenantUser[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isSavingBranch, setIsSavingBranch] = useState(false);
@@ -34,11 +42,64 @@ const UserManagement: React.FC = () => {
   const [branchForm, setBranchForm] = useState(emptyBranchForm);
   const [userForm, setUserForm] = useState(emptyUserForm);
 
+  // Price Control Section states
+  const [isAddDressOpen, setIsAddDressOpen] = useState(false);
+  const [newDressForm, setNewDressForm] = useState({ name: '', unitPrice: '' });
+  const [editingDressId, setEditingDressId] = useState<string | null>(null);
+  const [editDressForm, setEditDressForm] = useState({ name: '', unitPrice: '' });
+  const [isSavingDress, setIsSavingDress] = useState(false);
+  const [selectedBranchEmployeeId, setSelectedBranchEmployeeId] = useState<string>('');
+  const [branchRateForm, setBranchRateForm] = useState<{ id: string | null; rate: string; effectiveFrom: string; note: string }>({
+    id: null,
+    rate: '',
+    effectiveFrom: today,
+    note: '',
+  });
+  const [dailyRateForm, setDailyRateForm] = useState<{ id: string | null; rate: string; effectiveFrom: string; note: string }>({
+    id: null,
+    rate: '',
+    effectiveFrom: today,
+    note: '',
+  });
+  const [isSavingBranchRate, setIsSavingBranchRate] = useState(false);
+
   if (!context) {
     return <div>Loading...</div>;
   }
 
-  const { accessToken, currentUser, branches, refreshCloudData, activeBranchId, setActiveBranchId } = context;
+  const {
+    accessToken,
+    currentUser,
+    branches,
+    refreshCloudData,
+    activeBranchId,
+    setActiveBranchId,
+    dressPrices,
+    saveDressPrice,
+    deleteDressPrice,
+    employees,
+    saveEmployeeRecord,
+  } = context;
+
+  const branchEmployees = useMemo(
+    () => employees.filter((emp) => emp.type === 'BranchEmployee'),
+    [employees],
+  );
+
+  useEffect(() => {
+    if (branchEmployees.length === 0) {
+      if (selectedBranchEmployeeId) setSelectedBranchEmployeeId('');
+      return;
+    }
+    if (!branchEmployees.some((emp) => emp.id === selectedBranchEmployeeId)) {
+      setSelectedBranchEmployeeId(branchEmployees[0].id);
+    }
+  }, [branchEmployees, selectedBranchEmployeeId]);
+
+  const selectedBranchEmployee = useMemo(
+    () => branchEmployees.find((emp) => emp.id === selectedBranchEmployeeId) || null,
+    [branchEmployees, selectedBranchEmployeeId],
+  );
 
   const branchNameById = useMemo(() => {
     return new Map(branches.map((branch) => [branch.id, branch.name]));
@@ -256,6 +317,191 @@ const UserManagement: React.FC = () => {
       window.alert('Branch deleted successfully.');
     } catch (error) {
       window.alert(error instanceof Error ? error.message : 'Unable to delete branch.');
+    }
+  };
+
+  const handleAddDressSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const trimmedName = newDressForm.name.trim();
+    const parsedPrice = Number(newDressForm.unitPrice);
+    if (!trimmedName) {
+      window.alert('Enter a dress name.');
+      return;
+    }
+    if (!Number.isFinite(parsedPrice) || parsedPrice < 0) {
+      window.alert('Enter a valid non-negative unit price.');
+      return;
+    }
+
+    setIsSavingDress(true);
+    try {
+      await saveDressPrice({
+        name: trimmedName,
+        unitPrice: parsedPrice,
+      });
+      setNewDressForm({ name: '', unitPrice: '' });
+      setIsAddDressOpen(false);
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : 'Unable to save dress price.');
+    } finally {
+      setIsSavingDress(false);
+    }
+  };
+
+  const startEditDress = (item: DressCatalogItem) => {
+    setEditingDressId(item.id);
+    setEditDressForm({
+      name: item.name,
+      unitPrice: String(item.unitPrice),
+    });
+  };
+
+  const handleUpdateDressSubmit = async (itemId: string) => {
+    const trimmedName = editDressForm.name.trim();
+    const parsedPrice = Number(editDressForm.unitPrice);
+    if (!trimmedName) {
+      window.alert('Dress name cannot be blank.');
+      return;
+    }
+    if (!Number.isFinite(parsedPrice) || parsedPrice < 0) {
+      window.alert('Enter a valid non-negative unit price.');
+      return;
+    }
+
+    setIsSavingDress(true);
+    try {
+      await saveDressPrice({
+        id: itemId,
+        name: trimmedName,
+        unitPrice: parsedPrice,
+      });
+      setEditingDressId(null);
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : 'Unable to update dress price.');
+    } finally {
+      setIsSavingDress(false);
+    }
+  };
+
+  const handleDeleteDress = async (item: DressCatalogItem) => {
+    if (!window.confirm(`Delete "${item.name}" from Dress Types & Price Control?`)) {
+      return;
+    }
+    setIsSavingDress(true);
+    try {
+      await deleteDressPrice(item.id);
+      if (editingDressId === item.id) {
+        setEditingDressId(null);
+      }
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : 'Unable to delete dress price.');
+    } finally {
+      setIsSavingDress(false);
+    }
+  };
+
+  const resetBranchRateForm = () => {
+    setBranchRateForm({ id: null, rate: '', effectiveFrom: today, note: '' });
+  };
+
+  const resetDailyRateForm = () => {
+    setDailyRateForm({ id: null, rate: '', effectiveFrom: today, note: '' });
+  };
+
+  const resetAllRateForms = () => {
+    resetBranchRateForm();
+    resetDailyRateForm();
+  };
+
+  const saveManagerRateEntry = async (
+    kind: 'daily' | 'piece',
+    event?: React.FormEvent,
+  ) => {
+    event?.preventDefault();
+    if (!selectedBranchEmployee) {
+      window.alert('Select a Branch Manager first.');
+      return;
+    }
+
+    const formState = kind === 'daily' ? dailyRateForm : branchRateForm;
+    const parsedRate = parseFloat(formState.rate);
+    const label = kind === 'daily' ? 'Per Day Amount' : 'Per Piece Incentive Amount';
+    if (!formState.effectiveFrom || !Number.isFinite(parsedRate) || parsedRate < 0) {
+      window.alert(`Enter a valid Effective From date and non-negative ${label}.`);
+      return;
+    }
+
+    const currentHistory =
+      kind === 'daily'
+        ? (selectedBranchEmployee.managerDailyRateHistory || [])
+        : (selectedBranchEmployee.branchPieceRateHistory || []);
+    const previousEntry = currentHistory.find((entry) => entry.id === formState.id);
+    const idPrefix = kind === 'daily' ? 'MGRDAY' : 'BRRATE';
+    const nextEntry: BranchPieceRate = {
+      id: formState.id || `${idPrefix}${Date.now()}${Math.floor(Math.random() * 1000)}`,
+      rate: parsedRate,
+      effectiveFrom: formState.effectiveFrom,
+      note: formState.note.trim() || undefined,
+      createdAt: previousEntry?.createdAt || new Date().toISOString(),
+    };
+
+    const nextHistory = [
+      ...currentHistory.filter((entry) => entry.id !== nextEntry.id),
+      nextEntry,
+    ].sort((a, b) => a.effectiveFrom.localeCompare(b.effectiveFrom));
+
+    const candidateEmployee: Employee = {
+      ...selectedBranchEmployee,
+      ...(kind === 'daily'
+        ? { managerDailyRateHistory: nextHistory }
+        : { branchPieceRateHistory: nextHistory }),
+    };
+
+    const updatedEmployee =
+      kind === 'daily' ? recalculateBranchManagerWorkedDayLogs(candidateEmployee) : candidateEmployee;
+
+    setIsSavingBranchRate(true);
+    try {
+      await saveEmployeeRecord(updatedEmployee);
+      if (kind === 'daily') resetDailyRateForm();
+      else resetBranchRateForm();
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : `Unable to save ${label}.`);
+    } finally {
+      setIsSavingBranchRate(false);
+    }
+  };
+
+  const deleteManagerRateEntry = async (kind: 'daily' | 'piece', entryId: string) => {
+    if (!selectedBranchEmployee) return;
+    const label = kind === 'daily' ? 'Per Day Amount' : 'Per Piece Incentive Amount';
+    if (!window.confirm(`Delete this ${label} entry?`)) return;
+
+    const currentHistory =
+      kind === 'daily'
+        ? (selectedBranchEmployee.managerDailyRateHistory || [])
+        : (selectedBranchEmployee.branchPieceRateHistory || []);
+    const nextHistory = currentHistory.filter((entry) => entry.id !== entryId);
+
+    const candidateEmployee: Employee = {
+      ...selectedBranchEmployee,
+      ...(kind === 'daily'
+        ? { managerDailyRateHistory: nextHistory }
+        : { branchPieceRateHistory: nextHistory }),
+    };
+
+    const updatedEmployee =
+      kind === 'daily' ? recalculateBranchManagerWorkedDayLogs(candidateEmployee) : candidateEmployee;
+
+    setIsSavingBranchRate(true);
+    try {
+      await saveEmployeeRecord(updatedEmployee);
+      if (kind === 'daily' && dailyRateForm.id === entryId) resetDailyRateForm();
+      if (kind === 'piece' && branchRateForm.id === entryId) resetBranchRateForm();
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : `Unable to delete ${label}.`);
+    } finally {
+      setIsSavingBranchRate(false);
     }
   };
 
@@ -639,6 +885,400 @@ const UserManagement: React.FC = () => {
             </table>
           </div>
         )}
+      </section>
+
+      <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+        <div className="mb-6 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-center gap-3">
+            <div className="rounded-full bg-emerald-100 p-3 text-emerald-700">
+              <Coins size={20} />
+            </div>
+            <div>
+              <h2 className="text-xl font-bold text-slate-900">Price Control Section</h2>
+              <p className="text-sm text-slate-500">
+                Manage Order Dress Types, Cut-Base Employee Unit Prices, and Branch Manager Per-Day &amp; Per-Piece Amounts.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setIsAddDressOpen((current) => !current)}
+            className="inline-flex items-center justify-center rounded-full border-2 border-slate-900 bg-white px-5 py-2.5 text-sm font-bold text-slate-900 shadow-sm transition-colors hover:bg-slate-900 hover:text-white"
+          >
+            <PlusCircle className="mr-2" size={16} />
+            Add Dress and Price
+          </button>
+        </div>
+
+        {isAddDressOpen && (
+          <form
+            onSubmit={handleAddDressSubmit}
+            className="mb-6 grid gap-4 rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 sm:grid-cols-3 sm:items-end"
+          >
+            <div>
+              <label className="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-600">Dress Name</label>
+              <input
+                type="text"
+                value={newDressForm.name}
+                onChange={(e) => setNewDressForm((prev) => ({ ...prev, name: e.target.value }))}
+                placeholder="e.g. Shirt (Full Sleeve) or Safari Suit"
+                className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm outline-none focus:border-emerald-600"
+                required
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-600">Cut-Base Unit Price (Rs.)</label>
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                value={newDressForm.unitPrice}
+                onChange={(e) => setNewDressForm((prev) => ({ ...prev, unitPrice: e.target.value }))}
+                placeholder="360"
+                className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-bold text-slate-900 outline-none focus:border-emerald-600"
+                required
+              />
+            </div>
+            <div className="flex gap-2">
+              <button
+                type="submit"
+                disabled={isSavingDress}
+                className="inline-flex flex-1 items-center justify-center rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+              >
+                {isSavingDress ? <Loader2 className="mr-2 animate-spin" size={16} /> : <Check className="mr-2" size={16} />}
+                Save Dress
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsAddDressOpen(false);
+                  setNewDressForm({ name: '', unitPrice: '' });
+                }}
+                className="rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-bold text-slate-600 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+            </div>
+          </form>
+        )}
+
+        <div className="overflow-x-auto rounded-xl border-2 border-slate-800">
+          <table className="w-full border-collapse text-left text-sm">
+            <thead>
+              <tr className="border-b-2 border-slate-800 bg-slate-50 text-slate-900">
+                <th className="border-r-2 border-slate-800 px-5 py-3.5 text-base font-bold">Dress</th>
+                <th className="px-5 py-3.5 text-center text-base font-bold">Unit Price</th>
+                <th className="w-40 px-5 py-3.5 text-right text-xs font-bold uppercase tracking-wider text-slate-500">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {dressPrices.map((item) => {
+                const isEditing = editingDressId === item.id;
+                return (
+                  <tr key={item.id} className="border-b border-slate-300 last:border-b-0 hover:bg-slate-50/70">
+                    <td className="border-r-2 border-slate-800 px-5 py-3 font-semibold text-slate-900">
+                      {isEditing ? (
+                        <input
+                          type="text"
+                          value={editDressForm.name}
+                          onChange={(e) => setEditDressForm((prev) => ({ ...prev, name: e.target.value }))}
+                          className="w-full rounded-lg border border-blue-400 px-3 py-1.5 text-sm font-semibold outline-none"
+                        />
+                      ) : (
+                        item.name
+                      )}
+                    </td>
+                    <td className="px-5 py-3 text-center font-bold text-slate-900">
+                      {isEditing ? (
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          value={editDressForm.unitPrice}
+                          onChange={(e) => setEditDressForm((prev) => ({ ...prev, unitPrice: e.target.value }))}
+                          className="mx-auto w-32 rounded-lg border border-blue-400 px-3 py-1.5 text-center text-sm font-bold outline-none"
+                        />
+                      ) : (
+                        `Rs. ${Number(item.unitPrice || 0).toLocaleString()}`
+                      )}
+                    </td>
+                    <td className="px-5 py-3 text-right">
+                      <div className="flex justify-end gap-2">
+                        {isEditing ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={isSavingDress}
+                              onClick={() => void handleUpdateDressSubmit(item.id)}
+                              className="inline-flex items-center rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+                            >
+                              <Check className="mr-1" size={13} />
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingDressId(null)}
+                              className="inline-flex items-center rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-600 hover:bg-slate-50"
+                            >
+                              <X size={13} />
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => startEditDress(item)}
+                              className="inline-flex items-center rounded-lg bg-blue-50 px-3 py-1.5 text-xs font-bold text-blue-700 hover:bg-blue-100"
+                            >
+                              <Pencil className="mr-1" size={13} />
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isSavingDress}
+                              onClick={() => void handleDeleteDress(item)}
+                              className="inline-flex items-center rounded-lg bg-red-50 px-3 py-1.5 text-xs font-bold text-red-700 hover:bg-red-100 disabled:opacity-50"
+                            >
+                              <Trash2 className="mr-1" size={13} />
+                              Delete
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+              {dressPrices.length === 0 && (
+                <tr>
+                  <td colSpan={3} className="px-5 py-10 text-center text-sm text-slate-500">
+                    No dress prices configured yet. Click &ldquo;Add Dress and Price&rdquo; to add your first item.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        <div className="mt-8 rounded-2xl border border-slate-200 bg-slate-50 p-5">
+          <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <h3 className="text-lg font-bold text-slate-900">Branch Managers — Per Day &amp; Per Piece Incentive Rates</h3>
+              <p className="text-xs text-slate-500">
+                Configure (01) Per Day Amount for worked days and (03) Per Piece Incentive Amount on branch Cut-Base staff work.
+              </p>
+            </div>
+            {branchEmployees.length > 0 && (
+              <div className="sm:w-72">
+                <select
+                  value={selectedBranchEmployeeId}
+                  onChange={(e) => {
+                    setSelectedBranchEmployeeId(e.target.value);
+                    resetAllRateForms();
+                  }}
+                  className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-semibold text-slate-800 outline-none focus:border-emerald-600"
+                >
+                  {branchEmployees.map((emp) => (
+                    <option key={emp.id} value={emp.id}>
+                      {emp.name} ({emp.branchId ? branchNameById.get(emp.branchId) || 'Branch' : 'No Branch'})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
+
+          {branchEmployees.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-slate-300 bg-white px-4 py-8 text-center text-sm text-slate-500">
+              No Branch Managers found yet. Add a Branch Manager in Employee Management first, then configure their Per Day and Per Piece rates here.
+            </div>
+          ) : (
+            <div className="space-y-5">
+              <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
+                <table className="w-full text-left text-sm">
+                  <thead className="border-b border-slate-200 bg-slate-50 text-xs uppercase tracking-wider text-slate-500">
+                    <tr>
+                      <th className="px-4 py-3">Branch Manager</th>
+                      <th className="px-4 py-3">Manager Branch</th>
+                      <th className="px-4 py-3">Incentive Source Branch</th>
+                      <th className="px-4 py-3 text-right">Per Day Amount</th>
+                      <th className="px-4 py-3 text-right">Per Piece Incentive</th>
+                      <th className="px-4 py-3 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {branchEmployees.map((emp) => {
+                      const activeDailyRate = getManagerDailyRateForDate(emp, today);
+                      const activePieceRate = getBranchEmployeeRateForDate(emp, today);
+                      const isSelected = selectedBranchEmployee?.id === emp.id;
+                      return (
+                        <tr
+                          key={emp.id}
+                          className={`border-b border-slate-100 last:border-b-0 ${isSelected ? 'bg-emerald-50/60' : 'hover:bg-slate-50'}`}
+                        >
+                          <td className="px-4 py-3 font-semibold text-slate-900">{emp.name}</td>
+                          <td className="px-4 py-3 text-slate-600">{emp.branchId ? branchNameById.get(emp.branchId) || '—' : '—'}</td>
+                          <td className="px-4 py-3 text-slate-600">{emp.salarySourceBranchId ? branchNameById.get(emp.salarySourceBranchId) || '—' : '—'}</td>
+                          <td className="px-4 py-3 text-right font-bold text-indigo-700">Rs. {activeDailyRate.toLocaleString()}/day</td>
+                          <td className="px-4 py-3 text-right font-bold text-emerald-700">Rs. {activePieceRate.toLocaleString()}/pc</td>
+                          <td className="px-4 py-3 text-right">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedBranchEmployeeId(emp.id);
+                                resetAllRateForms();
+                              }}
+                              className={`rounded-lg px-3 py-1.5 text-xs font-bold ${isSelected ? 'bg-emerald-600 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'}`}
+                            >
+                              {isSelected ? 'Selected' : 'Manage Rates'}
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              {selectedBranchEmployee && (
+                <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+                  {[
+                    {
+                      kind: 'daily' as const,
+                      title: '01. Per Day Amount (Worked Day Allowance)',
+                      subtitle: `Daily rate for ${selectedBranchEmployee.name} (e.g. Rs. 1,000 / day)`,
+                      unitLabel: 'per day',
+                      inputLabel: 'Per Day Amount (Rs.)',
+                      form: dailyRateForm,
+                      setForm: setDailyRateForm,
+                      reset: resetDailyRateForm,
+                      history: getSortedManagerDailyRateHistory(selectedBranchEmployee),
+                      accentBtn: 'bg-indigo-600 hover:bg-indigo-700',
+                      accentText: 'text-indigo-700',
+                    },
+                    {
+                      kind: 'piece' as const,
+                      title: '03. Per Piece Incentive Amount (Cut-Base Staff)',
+                      subtitle: `Incentive per Cut-Base piece in ${selectedBranchEmployee.salarySourceBranchId ? branchNameById.get(selectedBranchEmployee.salarySourceBranchId) || 'branch' : 'branch'} (e.g. Rs. 50 / pc)`,
+                      unitLabel: 'per piece',
+                      inputLabel: 'Per Piece Amount (Rs.)',
+                      form: branchRateForm,
+                      setForm: setBranchRateForm,
+                      reset: resetBranchRateForm,
+                      history: getSortedBranchRateHistory(selectedBranchEmployee),
+                      accentBtn: 'bg-emerald-600 hover:bg-emerald-700',
+                      accentText: 'text-emerald-700',
+                    },
+                  ].map((panel) => (
+                    <div key={panel.kind} className="rounded-xl border border-slate-200 bg-white p-4">
+                      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h4 className="text-sm font-bold text-slate-900">{panel.title}</h4>
+                          <p className="text-xs text-slate-500">{panel.subtitle}</p>
+                        </div>
+                        {panel.form.id && (
+                          <button
+                            type="button"
+                            onClick={panel.reset}
+                            className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-bold text-slate-600 hover:bg-slate-50"
+                          >
+                            Cancel Edit
+                          </button>
+                        )}
+                      </div>
+
+                      <form onSubmit={(e) => void saveManagerRateEntry(panel.kind, e)} className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <div>
+                          <label className="mb-1 block text-xs font-bold uppercase tracking-wide text-slate-500">Effective From</label>
+                          <input
+                            type="date"
+                            value={panel.form.effectiveFrom}
+                            onChange={(e) => panel.setForm((prev) => ({ ...prev, effectiveFrom: e.target.value }))}
+                            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                            required
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-xs font-bold uppercase tracking-wide text-slate-500">{panel.inputLabel}</label>
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            value={panel.form.rate}
+                            onChange={(e) => panel.setForm((prev) => ({ ...prev, rate: e.target.value }))}
+                            placeholder="0.00"
+                            className={`w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-bold ${panel.accentText}`}
+                            required
+                          />
+                        </div>
+                        <div className="sm:col-span-2 flex gap-2">
+                          <input
+                            type="text"
+                            value={panel.form.note}
+                            onChange={(e) => panel.setForm((prev) => ({ ...prev, note: e.target.value }))}
+                            placeholder="Optional note"
+                            className="flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                          />
+                          <button
+                            type="submit"
+                            disabled={isSavingBranchRate}
+                            className={`rounded-lg px-4 py-2 text-sm font-bold text-white disabled:opacity-50 ${panel.accentBtn}`}
+                          >
+                            {isSavingBranchRate ? 'Saving...' : panel.form.id ? 'Update Rate' : 'Add Rate'}
+                          </button>
+                        </div>
+                      </form>
+
+                      <div className="mt-4 space-y-2">
+                        {panel.history.map((entry) => (
+                          <div key={entry.id} className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
+                            <div>
+                              <div className="text-sm font-bold text-slate-800">
+                                Rs. {entry.rate.toLocaleString()} {panel.unitLabel}
+                              </div>
+                              <div className="text-xs text-slate-500">
+                                From {entry.effectiveFrom}{entry.note ? ` • ${entry.note}` : ''}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  panel.setForm({
+                                    id: entry.id,
+                                    rate: entry.rate.toString(),
+                                    effectiveFrom: entry.effectiveFrom,
+                                    note: entry.note || '',
+                                  })
+                                }
+                                className="rounded-md bg-blue-50 px-3 py-1.5 text-xs font-bold text-blue-600 hover:bg-blue-100"
+                              >
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isSavingBranchRate}
+                                onClick={() => void deleteManagerRateEntry(panel.kind, entry.id)}
+                                className="rounded-md bg-red-50 px-3 py-1.5 text-xs font-bold text-red-600 hover:bg-red-100 disabled:opacity-50"
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                        {panel.history.length === 0 && (
+                          <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50 px-3 py-4 text-center text-xs italic text-slate-400">
+                            No {panel.inputLabel.toLowerCase()} set yet for {selectedBranchEmployee.name}.
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       </section>
     </div>
   );

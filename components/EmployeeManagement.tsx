@@ -1,7 +1,7 @@
 
 import React, { useState, useContext, useMemo, useRef, useEffect } from 'react';
 import { AppContext } from '../context/AppContext';
-import { BranchPieceRate, Employee, EmployeeAttendance, WorkLog, SalaryPayment, DRESS_TYPES } from '../types';
+import { DEFAULT_WORK_LOG_PRICES, Employee, EmployeeAttendance, ManagerSettlement, WorkLog, SalaryPayment, DRESS_TYPES } from '../types';
 import { PlusCircle, Search, User, Phone, DollarSign, Calendar, Clock, Printer, Trash2, ArrowLeft, Save, X, Scissors, List, Filter, CheckCircle2 } from 'lucide-react';
 import DressTypeDropdown from './DressTypeDropdown';
 import { printTailorLabel } from '../utils/labelPrinter';
@@ -9,13 +9,19 @@ import AdminFilterBar from './AdminFilterBar';
 import { downloadDataUri } from '../utils/downloads';
 import { loadJsPDF } from '../utils/pdfLoaders';
 import {
+    BRANCH_PIECE_LABEL,
+    WORKED_DAY_LABEL,
+    computeBranchManagerSalaryBreakdown,
+    getBranchEmployeeRateForDate,
+    getManagerDailyRateForDate,
+    isRecordInActiveManagerCycle,
+} from '../utils/branchRateUtils';
+import {
     checkInCloudEmployee,
     checkOutCloudEmployee,
     fetchCloudEmployeeAttendanceHistory,
     fetchCloudTodayAttendance,
 } from '../utils/cloudApi';
-
-const BRANCH_PIECE_LABEL = 'Branch Piece Count';
 const TEMP_ID_PREFIX = 'EMP';
 
 const EmployeeManagement: React.FC = () => {
@@ -63,29 +69,7 @@ const EmployeeManagement: React.FC = () => {
     const [editingWorkLog, setEditingWorkLog] = useState<{ logId: string, employeeId: string } | null>(null);
     const [editingPayment, setEditingPayment] = useState<{ payId: string, employeeId: string } | null>(null);
 
-    // Work Rate Mapping from Image
-    const WORK_LOG_PRICES: Record<string, number> = {
-        'Shirt': 320,
-        'Shirt (Full Sleeve)': 360,
-        'Shirt (Half Sleeve)': 360,
-        'Trouser': 400,
-        'Trouser (Official)': 510,
-        'Trouser (Denim)': 510,
-        'Trouser (Cut Model)': 510,
-        'School Shirt': 230,
-        'School Trouser': 400,
-        'Thobe': 500,
-        'Kurta': 360,
-        'Thobe with pajama': 600,
-        'Jubba with pajama': 600,
-        'Jubba': 500,
-        'Coat': 500,
-        'Waist Coat': 230,
-        'Elastic Trouser': 400,
-        'Elastic Shorts': 230,
-        'Band Shorts': 450,
-        'Bow': 50
-    };
+
 
     // Work Entry State
     const [workEntry, setWorkEntry] = useState({
@@ -110,17 +94,18 @@ const EmployeeManagement: React.FC = () => {
     // Filtering State for Detail View
     const [dateFilter, setDateFilter] = useState({ from: '', to: '' });
     const [isDressBreakdownOpen, setIsDressBreakdownOpen] = useState(false);
-    const [branchRateForm, setBranchRateForm] = useState<{ id: string | null; rate: string; effectiveFrom: string; note: string }>({
-        id: null,
-        rate: '',
-        effectiveFrom: today,
-        note: '',
-    });
+    const [managerWorkTab, setManagerWorkTab] = useState<'day' | 'cutbase'>('day');
+    const [managerAttendanceDates, setManagerAttendanceDates] = useState<string[]>([]);
+    const [isSettleModalOpen, setIsSettleModalOpen] = useState(false);
+    const [settleForm, setSettleForm] = useState({ amount: '', date: today, note: 'Weekly Salary Paid' });
+    const [isSettlingWeek, setIsSettlingWeek] = useState(false);
+
 
     if (!context) return <div>Loading...</div>;
     const {
         employees,
         setEmployees,
+        saveEmployeeRecord,
         saveEmployeeWorkLog,
         deleteEmployeeWorkLog,
         saveEmployeeSalaryPayment,
@@ -133,7 +118,20 @@ const EmployeeManagement: React.FC = () => {
         activeBranchId,
         currentUser,
         accessToken,
+        dressPrices,
     } = context;
+
+    const dressTypeOptions = useMemo(() => (
+        dressPrices.length > 0 ? dressPrices.map((item) => item.name) : DRESS_TYPES
+    ), [dressPrices]);
+
+    const dressPriceMap = useMemo(() => {
+        const map = new Map<string, number>(Object.entries(DEFAULT_WORK_LOG_PRICES));
+        dressPrices.forEach((item) => {
+            map.set(item.name, Number(item.unitPrice || 0));
+        });
+        return map;
+    }, [dressPrices]);
 
     // --- Helpers ---
 
@@ -144,55 +142,42 @@ const EmployeeManagement: React.FC = () => {
         if (paymentDateOrder !== 0) return paymentDateOrder;
         return (Date.parse(b.timestamp || '') || 0) - (Date.parse(a.timestamp || '') || 0);
     });
-    const getInitialPieceRates = () => ({ ...WORK_LOG_PRICES });
+    const getInitialPieceRates = () => {
+        const rates: Record<string, number> = {};
+        dressPriceMap.forEach((price, name) => {
+            rates[name] = price;
+        });
+        return rates;
+    };
     const getWritableBranchId = () => activeBranchId === 'all' ? currentUser?.branchId || branches[0]?.id || '' : activeBranchId;
     const isPieceBasedEmployee = (type?: Employee['type']) => !type || type === 'CutBase' || type === 'BranchEmployee';
     const createTempEmployeeId = () => `${TEMP_ID_PREFIX}${Date.now()}${Math.floor(Math.random() * 1000)}`;
-    const createBranchRateId = () => `BRRATE${Date.now()}${Math.floor(Math.random() * 1000)}`;
-    const getSortedBranchRateHistory = (employee?: Employee) => [...(employee?.branchPieceRateHistory || [])].sort((a, b) => a.effectiveFrom.localeCompare(b.effectiveFrom));
-    const getLegacyBranchRateFallback = (employee?: Employee) => {
-        const values = Object.values(employee?.pieceRates || {}).map((value) => Number(value)).filter((value) => value > 0);
-        return values[0] || 0;
-    };
-    const getBranchEmployeeRateForDate = (employee: Employee | undefined, date: string, fallbackRate = 0) => {
-        if (!employee) return fallbackRate;
-        const sorted = getSortedBranchRateHistory(employee);
-        if (sorted.length > 0) {
-            const effectiveRate = [...sorted].reverse().find((entry) => entry.effectiveFrom <= date);
-            if (effectiveRate) {
-                return effectiveRate.rate;
-            }
-            return sorted[0].rate;
-        }
-        return getLegacyBranchRateFallback(employee) || fallbackRate;
-    };
-    const recalculateBranchEmployeeLogs = (employee: Employee): Employee => {
-        if (employee.type !== 'BranchEmployee') {
-            return employee;
-        }
-
-        return {
-            ...employee,
-            workLogs: employee.workLogs.map((log) => {
-                if (log.salaryPerHour) {
-                    return log;
-                }
-
-                const rate = getBranchEmployeeRateForDate(employee, log.date, log.unitPrice);
-                return {
-                    ...log,
-                    dressType: log.autoGenerated ? BRANCH_PIECE_LABEL : log.dressType || BRANCH_PIECE_LABEL,
-                    unitPrice: rate,
-                    totalAmount: Number((log.quantity * rate).toFixed(2)),
-                };
-            }),
-        };
-    };
-    const resetBranchRateForm = () => setBranchRateForm({ id: null, rate: '', effectiveFrom: today, note: '' });
 
     const selectedEmployee = useMemo(() =>
         employees.find(e => e.id === selectedEmployeeId),
         [employees, selectedEmployeeId]);
+
+    useEffect(() => {
+        if (view !== 'detail' || !selectedEmployee || selectedEmployee.type !== 'BranchEmployee' || !accessToken) {
+            setManagerAttendanceDates([]);
+            return;
+        }
+        let cancelled = false;
+        fetchCloudEmployeeAttendanceHistory(accessToken, selectedEmployee.id)
+            .then((rows) => {
+                if (cancelled) return;
+                const checkedInDates = rows
+                    .filter((row) => Boolean(row.checkInAt))
+                    .map((row) => row.date);
+                setManagerAttendanceDates(checkedInDates);
+            })
+            .catch(() => {
+                if (!cancelled) setManagerAttendanceDates([]);
+            });
+        return () => {
+            cancelled = true;
+        };
+    }, [view, selectedEmployee?.id, selectedEmployee?.type, accessToken]);
 
     const filteredEmployees = useMemo(() => {
         if (!searchTerm) return employees;
@@ -364,9 +349,7 @@ const EmployeeManagement: React.FC = () => {
         if (!newEmployee.employeeBranchId) return;
         const normalizedName = newEmployee.name.trim().toLowerCase();
         const normalizedPhone = newEmployee.phone.replace(/\D/g, '');
-        const initialBranchPieceRate = parseFloat(newEmployee.branchPieceRate);
         if (newEmployee.type === 'BranchEmployee' && !newEmployee.salarySourceBranchId) return;
-        if (newEmployee.type === 'BranchEmployee' && (!newEmployee.branchPieceRateEffectiveFrom || isNaN(initialBranchPieceRate) || initialBranchPieceRate <= 0)) return;
 
         const duplicateEmployee = employees.find((employee) => (
             employee.branchId === newEmployee.employeeBranchId &&
@@ -388,12 +371,7 @@ const EmployeeManagement: React.FC = () => {
             type: newEmployee.type,
             salarySourceBranchId: newEmployee.type === 'BranchEmployee' ? newEmployee.salarySourceBranchId : undefined,
             pieceRates: newEmployee.type === 'CutBase' ? getInitialPieceRates() : {},
-            branchPieceRateHistory: newEmployee.type === 'BranchEmployee' ? [{
-                id: createBranchRateId(),
-                rate: initialBranchPieceRate,
-                effectiveFrom: newEmployee.branchPieceRateEffectiveFrom,
-                createdAt: new Date().toISOString(),
-            }] : [],
+            branchPieceRateHistory: [],
             workLogs: [],
             salaryPayments: [],
             joinedDate: today
@@ -403,54 +381,7 @@ const EmployeeManagement: React.FC = () => {
         setIsAddModalOpen(false);
     };
 
-    const handleSaveBranchRate = () => {
-        if (!selectedEmployee || selectedEmployee.type !== 'BranchEmployee') return;
 
-        const rate = parseFloat(branchRateForm.rate);
-        if (!branchRateForm.effectiveFrom || isNaN(rate) || rate < 0) return;
-
-        const previousEntry = selectedEmployee.branchPieceRateHistory?.find((entry) => entry.id === branchRateForm.id);
-        const nextEntry: BranchPieceRate = {
-            id: branchRateForm.id || createBranchRateId(),
-            rate,
-            effectiveFrom: branchRateForm.effectiveFrom,
-            note: branchRateForm.note.trim() || undefined,
-            createdAt: previousEntry?.createdAt || new Date().toISOString(),
-        };
-
-        const updatedEmployee = recalculateBranchEmployeeLogs({
-            ...selectedEmployee,
-            branchPieceRateHistory: [...(selectedEmployee.branchPieceRateHistory || []).filter((entry) => entry.id !== nextEntry.id), nextEntry]
-                .sort((a, b) => a.effectiveFrom.localeCompare(b.effectiveFrom)),
-        });
-
-        setEmployees(employees.map((employee) => employee.id === selectedEmployee.id ? updatedEmployee : employee));
-        resetBranchRateForm();
-    };
-
-    const startEditBranchRate = (entry: BranchPieceRate) => {
-        setBranchRateForm({
-            id: entry.id,
-            rate: entry.rate.toString(),
-            effectiveFrom: entry.effectiveFrom,
-            note: entry.note || '',
-        });
-    };
-
-    const handleDeleteBranchRate = (entryId: string) => {
-        if (!selectedEmployee || selectedEmployee.type !== 'BranchEmployee') return;
-        if (!window.confirm('Delete this branch piece rate?')) return;
-
-        const updatedEmployee = recalculateBranchEmployeeLogs({
-            ...selectedEmployee,
-            branchPieceRateHistory: (selectedEmployee.branchPieceRateHistory || []).filter((entry) => entry.id !== entryId),
-        });
-
-        setEmployees(employees.map((employee) => employee.id === selectedEmployee.id ? updatedEmployee : employee));
-        if (branchRateForm.id === entryId) {
-            resetBranchRateForm();
-        }
-    };
 
     const handleAddWorkLog = async () => {
         if (!selectedEmployee) return;
@@ -472,14 +403,29 @@ const EmployeeManagement: React.FC = () => {
             totalAmount = duration * workEntry.salaryPerHour;
             finalDressType = `Hour Based (${workEntry.startHour} - ${workEntry.endHour})`;
         } else if (selectedEmployee.type === 'BranchEmployee') {
-            const effectiveRate = getBranchEmployeeRateForDate(selectedEmployee, workEntry.date || today);
-            if (workEntry.quantity <= 0 || effectiveRate <= 0) return;
-            effectiveUnitPrice = effectiveRate;
-            totalAmount = workEntry.quantity * effectiveUnitPrice;
-            finalDressType = BRANCH_PIECE_LABEL;
+            if (managerWorkTab === 'day') {
+                const days = workEntry.quantity;
+                const dailyRate = getManagerDailyRateForDate(selectedEmployee, workEntry.date || today);
+                if (days <= 0 || dailyRate <= 0) {
+                    if (dailyRate <= 0) {
+                        window.alert('Set Per Day Amount first under Branches & Users -> Price Control Section.');
+                    }
+                    return;
+                }
+                effectiveUnitPrice = dailyRate;
+                totalAmount = Number((days * dailyRate).toFixed(2));
+                finalDressType = WORKED_DAY_LABEL;
+            } else {
+                if (!workEntry.dressType || workEntry.quantity <= 0) return;
+                effectiveUnitPrice = workEntry.unitPrice > 0
+                    ? workEntry.unitPrice
+                    : (dressPriceMap.get(workEntry.dressType) ?? selectedEmployee.pieceRates?.[workEntry.dressType] ?? 0);
+                totalAmount = Number((workEntry.quantity * effectiveUnitPrice).toFixed(2));
+                finalDressType = workEntry.dressType;
+            }
         } else {
             if (!workEntry.dressType || workEntry.quantity <= 0) return;
-            effectiveUnitPrice = selectedEmployee.pieceRates?.[workEntry.dressType] ?? workEntry.unitPrice;
+            effectiveUnitPrice = workEntry.unitPrice > 0 ? workEntry.unitPrice : (dressPriceMap.get(workEntry.dressType) ?? selectedEmployee.pieceRates?.[workEntry.dressType] ?? 0);
             totalAmount = workEntry.quantity * effectiveUnitPrice;
         }
 
@@ -498,8 +444,8 @@ const EmployeeManagement: React.FC = () => {
 
         void saveEmployeeWorkLog(selectedEmployee.id, newLog);
         setWorkEntry({
-            dressType: selectedEmployee.type === 'HourBase' ? 'Hourly Work' : selectedEmployee.type === 'BranchEmployee' ? BRANCH_PIECE_LABEL : '',
-            quantity: 0,
+            dressType: selectedEmployee.type === 'HourBase' ? 'Hourly Work' : (selectedEmployee.type === 'BranchEmployee' && managerWorkTab === 'day') ? WORKED_DAY_LABEL : '',
+            quantity: selectedEmployee.type === 'BranchEmployee' && managerWorkTab === 'day' ? 1 : 0,
             unitPrice: 0,
             startHour: '',
             endHour: '',
@@ -576,13 +522,13 @@ const EmployeeManagement: React.FC = () => {
     const handleEditExistingWorkLog = (log: WorkLog) => {
         if (!selectedEmployee) return;
 
-        if (selectedEmployee.type === 'BranchEmployee') {
+        if (selectedEmployee.type === 'BranchEmployee' && log.dressType === WORKED_DAY_LABEL) {
             if (log.autoGenerated) return;
-            const nQty = prompt('Enter new Piece Count:', log.quantity.toString());
+            const nQty = prompt('Enter worked day count:', log.quantity.toString());
             if (!nQty) return;
             const nextQuantity = parseInt(nQty, 10);
-            if (Number.isNaN(nextQuantity) || nextQuantity < 0) return;
-            const rate = getBranchEmployeeRateForDate(selectedEmployee, log.date, log.unitPrice);
+            if (Number.isNaN(nextQuantity) || nextQuantity <= 0) return;
+            const rate = getManagerDailyRateForDate(selectedEmployee, log.date, log.unitPrice);
             handleEditWorkLog(log.id, nextQuantity, rate);
             return;
         }
@@ -618,6 +564,88 @@ const EmployeeManagement: React.FC = () => {
             } catch (error) {
                 console.error(error);
             }
+        }
+    };
+
+    const handleImportAttendanceDays = async (daysToAdd: number) => {
+        if (!selectedEmployee || selectedEmployee.type !== 'BranchEmployee' || daysToAdd <= 0) return;
+        const dailyRate = getManagerDailyRateForDate(selectedEmployee, today);
+        if (dailyRate <= 0) {
+            window.alert('Set Per Day Amount first under Branches & Users -> Price Control Section.');
+            return;
+        }
+        const newLog: WorkLog = {
+            id: `WORK${Date.now()}`,
+            dressType: WORKED_DAY_LABEL,
+            quantity: daysToAdd,
+            unitPrice: dailyRate,
+            totalAmount: Number((daysToAdd * dailyRate).toFixed(2)),
+            date: today,
+            timestamp: new Date().toISOString(),
+        };
+        await saveEmployeeWorkLog(selectedEmployee.id, newLog);
+    };
+
+    const handleConfirmWeeklySettlement = async () => {
+        if (!selectedEmployee || selectedEmployee.type !== 'BranchEmployee' || isSettlingWeek) return;
+        const breakdown = computeBranchManagerSalaryBreakdown(selectedEmployee, employees, today);
+        const payoutAmount = Math.max(0, parseFloat(settleForm.amount) || 0);
+        const settlementDate = settleForm.date || today;
+        const settledAt = new Date().toISOString();
+        const noteText = settleForm.note.trim() || 'Weekly Salary Paid';
+
+        setIsSettlingWeek(true);
+        try {
+            let nextPayments = [...(selectedEmployee.salaryPayments || [])];
+            let createdPaymentId: string | undefined;
+
+            if (payoutAmount > 0) {
+                const savedPayment = await saveEmployeeSalaryPayment(selectedEmployee.id, {
+                    id: `PAY${Date.now()}`,
+                    amount: payoutAmount,
+                    date: settlementDate,
+                    timestamp: settledAt,
+                    note: noteText,
+                });
+                createdPaymentId = savedPayment.id;
+                nextPayments = [
+                    ...nextPayments.filter((p) => p.id !== savedPayment.id),
+                    savedPayment,
+                ];
+            }
+
+            const newSettlement: ManagerSettlement = {
+                id: `SETTLE${Date.now()}`,
+                periodStart: breakdown.periodStart,
+                periodEnd: settlementDate,
+                settledAt,
+                workedDays: breakdown.workedDaysCount,
+                perDayRate: breakdown.perDayRate,
+                maintenanceTotal: breakdown.maintenanceTotal,
+                cutbasePieces: breakdown.cutbasePiecesCount,
+                cutbaseTotal: breakdown.cutbaseTotal,
+                incentivePieces: breakdown.incentivePiecesCount,
+                perPieceRate: breakdown.perPieceRate,
+                incentiveTotal: breakdown.incentiveTotal,
+                incentiveBreakdown: breakdown.incentiveEmployees,
+                grossTotal: breakdown.grossTotal,
+                advancesPaid: breakdown.advancesPaid,
+                settlementPaid: payoutAmount,
+                paymentId: createdPaymentId,
+                note: noteText,
+            };
+
+            await saveEmployeeRecord({
+                ...selectedEmployee,
+                salaryPayments: nextPayments,
+                managerSettlements: [...(selectedEmployee.managerSettlements || []), newSettlement],
+            });
+
+            setIsSettleModalOpen(false);
+        } catch (error) {
+            window.alert(error instanceof Error ? error.message : 'Unable to settle weekly salary.');
+        } finally {
+            setIsSettlingWeek(false);
         }
     };
 
@@ -675,9 +703,32 @@ const EmployeeManagement: React.FC = () => {
                 y += 6;
             }
 
-            // Total Dress Count for Cut Base
+            const isManagerPdf = selectedEmployee.type === 'BranchEmployee';
+            const managerPdfBreakdown = isManagerPdf
+                ? computeBranchManagerSalaryBreakdown(selectedEmployee, employees, today)
+                : null;
+
+            // Total Dress Count for Cut Base / Manager 3-part breakdown
             const isPieceBased = isPieceBasedEmployee(selectedEmployee.type);
-            if (isPieceBased) {
+            if (isManagerPdf && managerPdfBreakdown) {
+                pdf.setFont('helvetica', 'bold');
+                pdf.text(`Branch Manager Weekly Salary (Cycle since ${managerPdfBreakdown.periodStart})`, margin, y);
+                y += 6;
+                pdf.setFont('helvetica', 'normal');
+                pdf.text(`01. Worked Days (${managerPdfBreakdown.workedDaysCount} x Rs. ${managerPdfBreakdown.perDayRate}): Rs. ${managerPdfBreakdown.maintenanceTotal.toFixed(2)}`, margin, y);
+                y += 5;
+                pdf.text(`02. Own CutBase (${managerPdfBreakdown.cutbasePiecesCount} pcs): Rs. ${managerPdfBreakdown.cutbaseTotal.toFixed(2)}`, margin, y);
+                y += 5;
+                pdf.text(`03. Staff Incentive (${managerPdfBreakdown.incentivePiecesCount} pcs x Rs. ${managerPdfBreakdown.perPieceRate}): Rs. ${managerPdfBreakdown.incentiveTotal.toFixed(2)}`, margin, y);
+                y += 5;
+                managerPdfBreakdown.incentiveEmployees.forEach((empRow) => {
+                    pdf.setFontSize(9);
+                    pdf.text(`   - ${empRow.employeeName}: ${empRow.pieces} pcs = Rs. ${empRow.amount.toFixed(2)}`, margin, y);
+                    y += 4.5;
+                });
+                pdf.setFontSize(10);
+                y += 2;
+            } else if (isPieceBased) {
                 const totalDressCount = selectedEmployee.workLogs.filter(log => {
                     if (dateFilter.from && log.date < dateFilter.from) return false;
                     if (dateFilter.to && log.date > dateFilter.to) return false;
@@ -731,8 +782,9 @@ const EmployeeManagement: React.FC = () => {
             pdf.line(margin, y, pageWidth - margin, y);
             y += 6;
             pdf.setFont('helvetica', 'bold');
+            const effectiveTotalEarned = managerPdfBreakdown ? managerPdfBreakdown.grossTotal : totalEarned;
             pdf.text('TOTAL EARNED:', margin + 120, y);
-            pdf.text(totalEarned.toFixed(2), pageWidth - margin - 2, y, { align: 'right' });
+            pdf.text(effectiveTotalEarned.toFixed(2), pageWidth - margin - 2, y, { align: 'right' });
             y += 12;
 
             // Payments Table
@@ -774,7 +826,8 @@ const EmployeeManagement: React.FC = () => {
             y += 12;
 
             // Summary Box
-            const balance = totalEarned - totalPaid;
+            const effectivePaid = managerPdfBreakdown ? managerPdfBreakdown.advancesPaid : totalPaid;
+            const balance = effectiveTotalEarned - effectivePaid;
             pdf.setFillColor(240, 240, 240);
             pdf.rect(margin, y, pageWidth - (margin * 2), 15, 'F');
             pdf.setFontSize(12);
@@ -813,34 +866,41 @@ const EmployeeManagement: React.FC = () => {
             return true;
         });
 
-        const filteredEarnings = calculateTotalEarnings(filteredWorkLogs);
-        const filteredPaid = calculateTotalPaid(filteredPayments);
-        const pendingAmount = filteredEarnings - filteredPaid;
-        const branchRateHistory = getSortedBranchRateHistory(selectedEmployee);
-        const branchEmployeeRate = selectedEmployee.type === 'BranchEmployee'
-            ? getBranchEmployeeRateForDate(selectedEmployee, workEntry.date || today)
+        const isBranchManager = selectedEmployee.type === 'BranchEmployee';
+        const managerBreakdown = isBranchManager
+            ? computeBranchManagerSalaryBreakdown(selectedEmployee, employees, workEntry.date || today)
+            : null;
+        const managerDailyRate = managerBreakdown?.perDayRate ?? 0;
+        const managerPieceRate = managerBreakdown?.perPieceRate ?? 0;
+
+        const attendanceDaysInActiveCycle = isBranchManager
+            ? Array.from(
+                new Set(
+                    managerAttendanceDates.filter((attDate) =>
+                        isRecordInActiveManagerCycle(attDate, `${attDate}T23:59:59Z`, selectedEmployee),
+                    ),
+                ),
+            ).length
             : 0;
-        const branchDailySummary = selectedEmployee.type === 'BranchEmployee'
-            ? Object.values(filteredWorkLogs.reduce((summary, log) => {
-                const key = `${log.date}__${log.unitPrice}`;
-                if (!summary[key]) {
-                    summary[key] = {
-                        date: log.date,
-                        quantity: 0,
-                        unitPrice: log.unitPrice,
-                        totalAmount: 0,
-                    };
-                }
-                summary[key].quantity += log.quantity;
-                summary[key].totalAmount += log.totalAmount;
-                return summary;
-            }, {} as Record<string, { date: string; quantity: number; unitPrice: number; totalAmount: number }>)).sort((a, b) => b.date.localeCompare(a.date))
-            : [];
+        const unloggedAttendanceDays = Math.max(
+            0,
+            attendanceDaysInActiveCycle - (managerBreakdown?.workedDaysCount || 0),
+        );
+
+        const filteredEarnings = managerBreakdown
+            ? managerBreakdown.grossTotal
+            : calculateTotalEarnings(filteredWorkLogs);
+        const filteredPaid = managerBreakdown
+            ? managerBreakdown.advancesPaid
+            : calculateTotalPaid(filteredPayments);
+        const pendingAmount = managerBreakdown
+            ? managerBreakdown.netPending
+            : filteredEarnings - filteredPaid;
 
         // Dress Count Calculations
         const dressBreakdown: Record<string, number> = {};
-        filteredWorkLogs.forEach(log => {
-            if (isPieceBasedEmployee(selectedEmployee.type)) {
+        (managerBreakdown ? managerBreakdown.ownCutbaseLogs : filteredWorkLogs).forEach(log => {
+            if (isPieceBasedEmployee(selectedEmployee.type) && log.dressType !== WORKED_DAY_LABEL) {
                 dressBreakdown[log.dressType] = (dressBreakdown[log.dressType] || 0) + log.quantity;
             }
         });
@@ -942,27 +1002,38 @@ const EmployeeManagement: React.FC = () => {
                         <h1 className="text-3xl font-bold text-gray-900">{selectedEmployee.name}</h1>
                         <p className="text-gray-500 font-medium flex items-center mt-1">
                             <Phone size={16} className="mr-2" /> {selectedEmployee.phone}
-                            <span className={`ml-4 px-2 py-0.5 rounded text-xs font-bold ${selectedEmployee.type === 'HourBase' ? 'bg-orange-100 text-orange-600' : selectedEmployee.type === 'BranchEmployee' ? 'bg-emerald-100 text-emerald-700' : 'bg-blue-100 text-blue-600'}`}>
-                                {selectedEmployee.type === 'HourBase' ? 'Hour Base' : selectedEmployee.type === 'BranchEmployee' ? 'Branch Employee' : 'Cut Base'}
+                            <span className={`ml-4 px-2 py-0.5 rounded text-xs font-bold ${selectedEmployee.type === 'HourBase' ? 'bg-orange-100 text-orange-600' : isBranchManager ? 'bg-emerald-100 text-emerald-700' : 'bg-blue-100 text-blue-600'}`}>
+                                {selectedEmployee.type === 'HourBase' ? 'Hour Base' : isBranchManager ? 'Branch Manager' : 'Cut Base'}
                             </span>
                         </p>
-                        {selectedEmployee.type === 'BranchEmployee' && selectedEmployee.salarySourceBranchId && (
+                        {isBranchManager && (
                             <p className="mt-2 text-sm font-semibold text-emerald-700">
-                                Piece Count Source Branch: {getBranchName(selectedEmployee.salarySourceBranchId)}
+                                Managed Branch (Cut-Base Incentive Source): {getBranchName(selectedEmployee.salarySourceBranchId || selectedEmployee.branchId)}
+                                {managerBreakdown?.lastSettledAt && (
+                                    <span className="ml-3 rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600">
+                                        Current cycle since {managerBreakdown.periodStart}
+                                    </span>
+                                )}
                             </p>
                         )}
                     </div>
-                    <div className="flex gap-8 text-right">
+                    <div className="flex flex-wrap items-center gap-6 text-right">
                         <div>
-                            <p className="text-xs font-bold text-gray-400 uppercase tracking-wider">Filtered Earnings</p>
+                            <p className="text-xs font-bold text-gray-400 uppercase tracking-wider">
+                                {isBranchManager ? 'Current Week Salary' : 'Filtered Earnings'}
+                            </p>
                             <p className="text-2xl font-bold text-gray-900">Rs. {filteredEarnings.toLocaleString()}</p>
                         </div>
                         <div>
-                            <p className="text-xs font-bold text-gray-400 uppercase tracking-wider">Filtered Paid</p>
+                            <p className="text-xs font-bold text-gray-400 uppercase tracking-wider">
+                                {isBranchManager ? 'Advances Paid' : 'Filtered Paid'}
+                            </p>
                             <p className="text-2xl font-bold text-emerald-600">Rs. {filteredPaid.toLocaleString()}</p>
                         </div>
                         <div>
-                            <p className="text-xs font-bold text-gray-400 uppercase tracking-wider">Filtered Pending</p>
+                            <p className="text-xs font-bold text-gray-400 uppercase tracking-wider">
+                                {isBranchManager ? 'Payable Balance' : 'Filtered Pending'}
+                            </p>
                             <p className={`text-3xl font-black ${pendingAmount < 0 ? 'text-red-600' : 'text-indigo-600'}`}>
                                 {pendingAmount < 0 ? 'Extra: ' : ''}Rs. {Math.abs(pendingAmount).toLocaleString()}
                             </p>
@@ -972,7 +1043,9 @@ const EmployeeManagement: React.FC = () => {
                                 onClick={() => setIsDressBreakdownOpen(true)}
                                 className="flex flex-col items-center justify-center bg-indigo-50 px-4 py-2 rounded-xl border border-indigo-100 hover:bg-indigo-100 transition-all group"
                             >
-                                <p className="text-xs font-bold text-indigo-400 uppercase tracking-wider group-hover:text-indigo-600 transition-colors">{selectedEmployee.type === 'BranchEmployee' ? 'Piece Count' : 'Dress Count'}</p>
+                                <p className="text-xs font-bold text-indigo-400 uppercase tracking-wider group-hover:text-indigo-600 transition-colors">
+                                    {isBranchManager ? 'Own CutBase' : 'Dress Count'}
+                                </p>
                                 <div className="flex items-center gap-2">
                                     <p className="text-3xl font-black text-indigo-700">{totalDressCount}</p>
                                     <Scissors size={20} className="text-indigo-500" />
@@ -1046,109 +1119,126 @@ const EmployeeManagement: React.FC = () => {
                                 </>
                             ) : (
                                 <>
-                                    {selectedEmployee.type === 'BranchEmployee' ? (
+                                    {isBranchManager ? (
                                         <>
-                                            <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm">
-                                                <div className="font-bold text-emerald-800">Piece count source branch</div>
-                                                <div className="mt-1 text-emerald-700">{selectedEmployee.salarySourceBranchId ? getBranchName(selectedEmployee.salarySourceBranchId) : 'No branch selected'}</div>
+                                            <div className="inline-flex w-full rounded-xl border border-slate-200 bg-slate-50 p-1">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        setManagerWorkTab('day');
+                                                        setWorkEntry((prev) => ({
+                                                            ...prev,
+                                                            dressType: WORKED_DAY_LABEL,
+                                                            quantity: prev.quantity > 0 ? prev.quantity : 1,
+                                                        }));
+                                                    }}
+                                                    className={`flex-1 rounded-lg px-3 py-2 text-xs font-bold transition-colors ${managerWorkTab === 'day' ? 'bg-indigo-600 text-white shadow-sm' : 'text-slate-600 hover:bg-white'}`}
+                                                >
+                                                    01. Add Worked Day (Per Day)
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        setManagerWorkTab('cutbase');
+                                                        setWorkEntry((prev) => ({
+                                                            ...prev,
+                                                            dressType: prev.dressType === WORKED_DAY_LABEL ? '' : prev.dressType,
+                                                            quantity: prev.dressType === WORKED_DAY_LABEL ? 0 : prev.quantity,
+                                                        }));
+                                                    }}
+                                                    className={`flex-1 rounded-lg px-3 py-2 text-xs font-bold transition-colors ${managerWorkTab === 'cutbase' ? 'bg-emerald-600 text-white shadow-sm' : 'text-slate-600 hover:bg-white'}`}
+                                                >
+                                                    02. Add Own CutBase Work
+                                                </button>
                                             </div>
-                                            <div className="grid grid-cols-3 gap-4">
-                                                <div>
-                                                    <label className="block text-sm font-medium text-gray-700 mb-1">Piece Count</label>
-                                                    <input
-                                                        type="number"
-                                                        value={workEntry.quantity}
-                                                        onChange={e => setWorkEntry({ ...workEntry, quantity: parseInt(e.target.value) || 0 })}
-                                                        className="w-full border rounded-lg px-3 py-2 text-center font-bold"
-                                                    />
-                                                </div>
-                                                <div>
-                                                    <label className="block text-sm font-medium text-gray-700 mb-1">Per Piece Amount</label>
-                                                    <div className="w-full rounded-lg border bg-emerald-50 px-3 py-2 text-center font-bold text-emerald-700">
-                                                        {branchEmployeeRate.toFixed(2)}
-                                                    </div>
-                                                </div>
-                                                <div>
-                                                    <label className="block text-sm font-medium text-gray-700 mb-1">Total Amount</label>
-                                                    <div className="w-full bg-gray-50 border rounded-lg px-3 py-2 text-center font-bold text-indigo-600">
-                                                        {(workEntry.quantity * branchEmployeeRate).toFixed(2)}
-                                                    </div>
-                                                </div>
-                                            </div>
-                                            <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
-                                                <div className="mb-3 flex items-start justify-between gap-4">
-                                                    <div>
-                                                        <p className="text-sm font-bold text-slate-800">Per Piece Rate History</p>
-                                                        <p className="text-xs text-slate-500">Set the branch employee amount with effective dates. Logs from that date onward recalculate automatically.</p>
-                                                    </div>
-                                                    {branchRateForm.id && (
-                                                        <button
-                                                            onClick={resetBranchRateForm}
-                                                            className="rounded-lg bg-white px-3 py-1.5 text-xs font-bold text-slate-600 border border-slate-200"
-                                                        >
-                                                            Cancel Edit
-                                                        </button>
-                                                    )}
-                                                </div>
-                                                <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
-                                                    <div>
-                                                        <label className="mb-1 block text-xs font-bold uppercase tracking-wide text-slate-500">Effective From</label>
-                                                        <input
-                                                            type="date"
-                                                            value={branchRateForm.effectiveFrom}
-                                                            onChange={(e) => setBranchRateForm({ ...branchRateForm, effectiveFrom: e.target.value })}
-                                                            className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
-                                                        />
-                                                    </div>
-                                                    <div>
-                                                        <label className="mb-1 block text-xs font-bold uppercase tracking-wide text-slate-500">Per Piece</label>
-                                                        <input
-                                                            type="number"
-                                                            value={branchRateForm.rate}
-                                                            onChange={(e) => setBranchRateForm({ ...branchRateForm, rate: e.target.value })}
-                                                            className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-bold text-emerald-700"
-                                                            placeholder="0.00"
-                                                        />
-                                                    </div>
-                                                    <div className="md:col-span-2">
-                                                        <label className="mb-1 block text-xs font-bold uppercase tracking-wide text-slate-500">Note</label>
-                                                        <input
-                                                            type="text"
-                                                            value={branchRateForm.note}
-                                                            onChange={(e) => setBranchRateForm({ ...branchRateForm, note: e.target.value })}
-                                                            className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
-                                                            placeholder="Optional reason"
-                                                        />
-                                                    </div>
-                                                </div>
-                                                <div className="mt-3 flex justify-end">
-                                                    <button
-                                                        onClick={handleSaveBranchRate}
-                                                        className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-bold text-white hover:bg-emerald-700"
-                                                    >
-                                                        {branchRateForm.id ? 'Update Rate' : 'Add Rate'}
-                                                    </button>
-                                                </div>
-                                                <div className="mt-4 space-y-2">
-                                                    {branchRateHistory.map((entry) => (
-                                                        <div key={entry.id} className="flex items-center justify-between rounded-lg border border-white bg-white px-3 py-2">
-                                                            <div>
-                                                                <div className="text-sm font-bold text-slate-800">Rs. {entry.rate.toLocaleString()} per piece</div>
-                                                                <div className="text-xs text-slate-500">From {entry.effectiveFrom}{entry.note ? ` • ${entry.note}` : ''}</div>
-                                                            </div>
-                                                            <div className="flex items-center gap-2">
-                                                                <button onClick={() => startEditBranchRate(entry)} className="rounded-md bg-blue-50 px-3 py-1.5 text-xs font-bold text-blue-600">Edit</button>
-                                                                <button onClick={() => handleDeleteBranchRate(entry.id)} className="rounded-md bg-red-50 px-3 py-1.5 text-xs font-bold text-red-600">Delete</button>
+
+                                            {managerWorkTab === 'day' ? (
+                                                <>
+                                                    <div className="grid grid-cols-3 gap-4">
+                                                        <div>
+                                                            <label className="block text-sm font-medium text-gray-700 mb-1">Worked Days</label>
+                                                            <input
+                                                                type="number"
+                                                                min="1"
+                                                                value={workEntry.quantity || ''}
+                                                                onChange={e => setWorkEntry({ ...workEntry, quantity: parseInt(e.target.value, 10) || 0 })}
+                                                                className="w-full border rounded-lg px-3 py-2 text-center font-bold"
+                                                                placeholder="1"
+                                                            />
+                                                        </div>
+                                                        <div>
+                                                            <label className="block text-sm font-medium text-gray-700 mb-1">Per Day Amount</label>
+                                                            <div className="w-full rounded-lg border bg-indigo-50 px-3 py-2 text-center font-bold text-indigo-700">
+                                                                {managerDailyRate.toFixed(2)}
                                                             </div>
                                                         </div>
-                                                    ))}
-                                                    {branchRateHistory.length === 0 && (
-                                                        <div className="rounded-lg border border-dashed border-slate-200 bg-white px-3 py-4 text-sm italic text-slate-400">
-                                                            No branch piece rates added yet.
+                                                        <div>
+                                                            <label className="block text-sm font-medium text-gray-700 mb-1">Total</label>
+                                                            <div className="w-full bg-gray-50 border rounded-lg px-3 py-2 text-center font-bold text-indigo-600">
+                                                                {((workEntry.quantity || 0) * managerDailyRate).toFixed(2)}
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    {unloggedAttendanceDays > 0 && (
+                                                        <div className="flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs">
+                                                            <span className="font-semibold text-emerald-800">
+                                                                {attendanceDaysInActiveCycle} attendance check-in day(s) found ({unloggedAttendanceDays} not logged yet).
+                                                            </span>
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => void handleImportAttendanceDays(unloggedAttendanceDays)}
+                                                                className="rounded-lg bg-emerald-600 px-3 py-1.5 font-bold text-white hover:bg-emerald-700"
+                                                            >
+                                                                Import +{unloggedAttendanceDays} Day(s)
+                                                            </button>
                                                         </div>
                                                     )}
-                                                </div>
-                                            </div>
+                                                    <p className="text-xs text-slate-500">
+                                                        Per Day Amount (Rs. {managerDailyRate.toLocaleString()}) &amp; Per Piece Incentive (Rs. {managerPieceRate.toLocaleString()}) are managed in <span className="font-semibold text-slate-700">Branches &amp; Users &rarr; Price Control Section</span>.
+                                                    </p>
+                                                </>
+                                            ) : (
+                                                <>
+                                                    <div>
+                                                        <label className="block text-sm font-medium text-gray-700 mb-1">Select Dress</label>
+                                                        <DressTypeDropdown
+                                                            value={workEntry.dressType === WORKED_DAY_LABEL ? '' : workEntry.dressType}
+                                                            onChange={(val) => setWorkEntry({
+                                                                ...workEntry,
+                                                                dressType: val,
+                                                                unitPrice: dressPriceMap.get(val) ?? selectedEmployee.pieceRates?.[val] ?? 0
+                                                            })}
+                                                            dressTypes={dressTypeOptions}
+                                                        />
+                                                    </div>
+                                                    <div className="grid grid-cols-3 gap-4">
+                                                        <div>
+                                                            <label className="block text-sm font-medium text-gray-700 mb-1">Qty</label>
+                                                            <input
+                                                                type="number"
+                                                                value={workEntry.quantity}
+                                                                onChange={e => setWorkEntry({ ...workEntry, quantity: parseInt(e.target.value, 10) || 0 })}
+                                                                className="w-full border rounded-lg px-3 py-2 text-center font-bold"
+                                                            />
+                                                        </div>
+                                                        <div>
+                                                            <label className="block text-sm font-medium text-gray-700 mb-1">Unit Price</label>
+                                                            <input
+                                                                type="number"
+                                                                value={workEntry.unitPrice}
+                                                                onChange={e => setWorkEntry({ ...workEntry, unitPrice: parseFloat(e.target.value) || 0 })}
+                                                                className="w-full border rounded-lg px-3 py-2 text-center"
+                                                            />
+                                                        </div>
+                                                        <div>
+                                                            <label className="block text-sm font-medium text-gray-700 mb-1">Total</label>
+                                                            <div className="w-full bg-gray-50 border rounded-lg px-3 py-2 text-center font-bold text-emerald-700">
+                                                                {(workEntry.quantity * workEntry.unitPrice).toFixed(2)}
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                </>
+                                            )}
                                         </>
                                     ) : (
                                         <>
@@ -1159,9 +1249,9 @@ const EmployeeManagement: React.FC = () => {
                                                     onChange={(val) => setWorkEntry({
                                                         ...workEntry,
                                                         dressType: val,
-                                                        unitPrice: selectedEmployee.pieceRates?.[val] || WORK_LOG_PRICES[val] || 0
+                                                        unitPrice: dressPriceMap.get(val) ?? selectedEmployee.pieceRates?.[val] ?? 0
                                                     })}
-                                                    dressTypes={DRESS_TYPES}
+                                                    dressTypes={dressTypeOptions}
                                                 />
                                             </div>
                                             <div className="grid grid-cols-3 gap-4">
@@ -1195,7 +1285,7 @@ const EmployeeManagement: React.FC = () => {
                                 </>
                             )}
                             <button onClick={handleAddWorkLog} className="w-full py-3 bg-indigo-600 text-white rounded-xl font-bold hover:bg-indigo-700 transition-colors">
-                                {selectedEmployee.type === 'BranchEmployee' ? 'Add Manual Piece Count' : 'Add Work Entry'}
+                                {isBranchManager ? (managerWorkTab === 'day' ? 'Add Worked Day Entry' : 'Add Own CutBase Entry') : 'Add Work Entry'}
                             </button>
                         </div>
                     </div>
@@ -1238,9 +1328,27 @@ const EmployeeManagement: React.FC = () => {
                                     />
                                 </div>
                             </div>
-                            <button onClick={handleAddPayment} className="w-full py-3 bg-emerald-600 text-white rounded-xl font-bold hover:bg-emerald-700 transition-colors">
-                                Add Payment
-                            </button>
+                            <div className="flex flex-col gap-2 sm:flex-row">
+                                <button onClick={handleAddPayment} className="flex-1 py-3 bg-emerald-600 text-white rounded-xl font-bold hover:bg-emerald-700 transition-colors">
+                                    {isBranchManager ? 'Record Mid-Week Advance' : 'Add Payment'}
+                                </button>
+                                {isBranchManager && managerBreakdown && (
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            setSettleForm({
+                                                amount: String(Math.max(0, managerBreakdown.netPending)),
+                                                date: today,
+                                                note: 'Weekly Salary Paid',
+                                            });
+                                            setIsSettleModalOpen(true);
+                                        }}
+                                        className="flex-1 py-3 bg-indigo-600 text-white rounded-xl font-bold hover:bg-indigo-700 transition-colors"
+                                    >
+                                        Pay &amp; Renew Week
+                                    </button>
+                                )}
+                            </div>
                             <div className="bg-emerald-50 rounded-lg p-4 mt-4">
                                 <div className="flex justify-between items-center mb-2">
                                     <span className="text-sm font-bold text-emerald-800">Recent Payment</span>
@@ -1254,39 +1362,179 @@ const EmployeeManagement: React.FC = () => {
                     </div>
                 </div>
 
-                {selectedEmployee.type === 'BranchEmployee' && (
-                    <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden print:hidden">
-                        <div className="bg-slate-50 px-6 py-4 border-b border-gray-200">
-                            <h3 className="font-bold text-gray-700">Daily Piece Count Summary</h3>
-                            <p className="mt-1 text-xs text-slate-500">Auto-generated and manual branch piece counts grouped by day.</p>
-                        </div>
-                        <div className="overflow-x-auto">
-                            <table className="w-full text-sm text-left">
-                                <thead className="bg-slate-50 text-xs uppercase text-slate-500">
-                                    <tr>
-                                        <th className="px-6 py-3">Date</th>
-                                        <th className="px-6 py-3 text-right">Piece Count</th>
-                                        <th className="px-6 py-3 text-right">Per Piece</th>
-                                        <th className="px-6 py-3 text-right">Total Amount</th>
-                                    </tr>
-                                </thead>
-                                <tbody className="divide-y divide-gray-100">
-                                    {branchDailySummary.map((entry) => (
-                                        <tr key={`${entry.date}-${entry.unitPrice}`} className="hover:bg-slate-50">
-                                            <td className="px-6 py-3 font-semibold text-slate-800">{entry.date}</td>
-                                            <td className="px-6 py-3 text-right font-bold text-slate-800">{entry.quantity}</td>
-                                            <td className="px-6 py-3 text-right font-bold text-emerald-700">Rs. {entry.unitPrice.toLocaleString()}</td>
-                                            <td className="px-6 py-3 text-right font-black text-indigo-600">Rs. {entry.totalAmount.toLocaleString()}</td>
-                                        </tr>
-                                    ))}
-                                    {branchDailySummary.length === 0 && (
-                                        <tr>
-                                            <td colSpan={4} className="px-6 py-8 text-center italic text-slate-400">No branch piece counts found for the selected period.</td>
-                                        </tr>
+                {isBranchManager && managerBreakdown && (
+                    <div className="space-y-6 print:hidden">
+                        <div className="rounded-2xl border-2 border-slate-800 bg-white p-6 shadow-sm">
+                            <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4">
+                                <div>
+                                    <h3 className="text-xl font-black text-slate-900">Branch Manager Weekly Salary Sheet (Active Cycle)</h3>
+                                    <p className="text-xs text-slate-500">
+                                        {managerBreakdown.lastSettledAt
+                                            ? `Active period since last weekly settlement (${managerBreakdown.periodStart})`
+                                            : `Active period from ${managerBreakdown.periodStart}`}
+                                    </p>
+                                </div>
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setSettleForm({
+                                            amount: String(Math.max(0, managerBreakdown.netPending)),
+                                            date: today,
+                                            note: 'Weekly Salary Paid',
+                                        });
+                                        setIsSettleModalOpen(true);
+                                    }}
+                                    className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-indigo-700"
+                                >
+                                    Pay &amp; Renew Week (Rs. {Math.max(0, managerBreakdown.netPending).toLocaleString()})
+                                </button>
+                            </div>
+
+                            <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
+                                {/* 01. Per Day Maintenance */}
+                                <div className="rounded-xl border border-indigo-200 bg-indigo-50/40 p-4">
+                                    <div className="flex items-center justify-between">
+                                        <span className="text-xs font-black uppercase tracking-wider text-indigo-600">01. Worked Days (Per Day)</span>
+                                        <span className="rounded-full bg-indigo-100 px-2.5 py-0.5 text-xs font-bold text-indigo-700">
+                                            Rs. {managerBreakdown.perDayRate.toLocaleString()}/day
+                                        </span>
+                                    </div>
+                                    <div className="mt-3 text-3xl font-black text-slate-900">
+                                        Rs. {managerBreakdown.maintenanceTotal.toLocaleString()}
+                                    </div>
+                                    <p className="mt-1 text-xs font-semibold text-slate-600">
+                                        {managerBreakdown.workedDaysCount} day(s) logged &times; Rs. {managerBreakdown.perDayRate.toLocaleString()}
+                                    </p>
+                                    {managerBreakdown.workedDayLogs.length > 0 && (
+                                        <div className="mt-3 space-y-1 border-t border-indigo-100 pt-2 text-xs text-slate-600">
+                                            {managerBreakdown.workedDayLogs.map((log) => (
+                                                <div key={log.id} className="flex justify-between">
+                                                    <span>{log.date} ({log.quantity}d &times; {log.unitPrice})</span>
+                                                    <span className="font-bold text-slate-800">Rs. {log.totalAmount.toLocaleString()}</span>
+                                                </div>
+                                            ))}
+                                        </div>
                                     )}
-                                </tbody>
-                            </table>
+                                </div>
+
+                                {/* 02. Manager Own CutBase */}
+                                <div className="rounded-xl border border-blue-200 bg-blue-50/40 p-4">
+                                    <div className="flex items-center justify-between">
+                                        <span className="text-xs font-black uppercase tracking-wider text-blue-700">02. Own CutBase Salary</span>
+                                        <span className="rounded-full bg-blue-100 px-2.5 py-0.5 text-xs font-bold text-blue-700">
+                                            {managerBreakdown.cutbasePiecesCount} pcs
+                                        </span>
+                                    </div>
+                                    <div className="mt-3 text-3xl font-black text-slate-900">
+                                        Rs. {managerBreakdown.cutbaseTotal.toLocaleString()}
+                                    </div>
+                                    <div className="mt-3 space-y-1 border-t border-blue-100 pt-2 text-xs text-slate-700">
+                                        {managerBreakdown.ownCutbaseByDress.map((row) => (
+                                            <div key={`${row.dressType}-${row.unitPrice}`} className="flex justify-between">
+                                                <span>{row.dressType} ({row.unitPrice} &times; {row.quantity})</span>
+                                                <span className="font-bold text-slate-900">Rs. {row.totalAmount.toLocaleString()}</span>
+                                            </div>
+                                        ))}
+                                        {managerBreakdown.ownCutbaseByDress.length === 0 && (
+                                            <div className="italic text-slate-400">No own CutBase work logged in this cycle yet.</div>
+                                        )}
+                                    </div>
+                                </div>
+
+                                {/* 03. Branch Employees CutBase Incentive */}
+                                <div className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-4">
+                                    <div className="flex items-center justify-between">
+                                        <span className="text-xs font-black uppercase tracking-wider text-emerald-700">03. Branch Staff Incentive</span>
+                                        <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-bold text-emerald-700">
+                                            {managerBreakdown.incentivePiecesCount} pcs &times; Rs. {managerBreakdown.perPieceRate.toLocaleString()}
+                                        </span>
+                                    </div>
+                                    <div className="mt-3 text-3xl font-black text-slate-900">
+                                        Rs. {managerBreakdown.incentiveTotal.toLocaleString()}
+                                    </div>
+                                    <div className="mt-3 space-y-2 border-t border-emerald-100 pt-2 text-xs">
+                                        {managerBreakdown.incentiveEmployees.map((empRow) => (
+                                            <div key={empRow.employeeId} className="rounded-lg bg-white/80 px-2.5 py-1.5 border border-emerald-100">
+                                                <div className="flex justify-between font-bold text-slate-900">
+                                                    <span>{empRow.employeeName}</span>
+                                                    <span className="text-emerald-700">{empRow.pieces} pcs = Rs. {empRow.amount.toLocaleString()}</span>
+                                                </div>
+                                                {Object.keys(empRow.byDress).length > 0 && (
+                                                    <div className="mt-0.5 text-[11px] text-slate-500">
+                                                        {Object.entries(empRow.byDress).map(([d, qty]) => `${d}: ${qty}`).join(', ')}
+                                                    </div>
+                                                )}
+                                            </div>
+                                        ))}
+                                        {managerBreakdown.incentiveEmployees.length === 0 && (
+                                            <div className="italic text-slate-400">No CutBase staff assigned to {getBranchName(selectedEmployee.salarySourceBranchId || selectedEmployee.branchId)}.</div>
+                                        )}
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div className="mt-5 grid grid-cols-2 gap-4 rounded-xl bg-slate-900 px-5 py-4 text-white sm:grid-cols-5">
+                                <div>
+                                    <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">01. Maintenance</p>
+                                    <p className="text-lg font-bold">Rs. {managerBreakdown.maintenanceTotal.toLocaleString()}</p>
+                                </div>
+                                <div>
+                                    <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">02. Own CutBase</p>
+                                    <p className="text-lg font-bold">Rs. {managerBreakdown.cutbaseTotal.toLocaleString()}</p>
+                                </div>
+                                <div>
+                                    <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">03. Staff Incentive</p>
+                                    <p className="text-lg font-bold">Rs. {managerBreakdown.incentiveTotal.toLocaleString()}</p>
+                                </div>
+                                <div>
+                                    <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Gross / Advances</p>
+                                    <p className="text-lg font-bold">
+                                        Rs. {managerBreakdown.grossTotal.toLocaleString()}
+                                        <span className="block text-xs font-normal text-emerald-300">- Adv: Rs. {managerBreakdown.advancesPaid.toLocaleString()}</span>
+                                    </p>
+                                </div>
+                                <div className="text-right">
+                                    <p className="text-[10px] font-bold uppercase tracking-wider text-amber-300">Net Payable</p>
+                                    <p className="text-2xl font-black text-amber-300">Rs. {managerBreakdown.netPending.toLocaleString()}</p>
+                                </div>
+                            </div>
                         </div>
+
+                        {managerBreakdown.settlements.length > 0 && (
+                            <div className="rounded-xl border border-slate-200 bg-white overflow-hidden shadow-sm">
+                                <div className="border-b border-slate-200 bg-slate-50 px-6 py-4">
+                                    <h3 className="font-bold text-slate-800">Weekly Salary Settlement History (Marked Paid &amp; Renewed)</h3>
+                                </div>
+                                <div className="overflow-x-auto">
+                                    <table className="w-full text-left text-sm">
+                                        <thead className="bg-slate-50 text-xs uppercase text-slate-500">
+                                            <tr>
+                                                <th className="px-5 py-3">Period</th>
+                                                <th className="px-5 py-3 text-right">01. Days</th>
+                                                <th className="px-5 py-3 text-right">02. Own CutBase</th>
+                                                <th className="px-5 py-3 text-right">03. Incentive</th>
+                                                <th className="px-5 py-3 text-right">Gross Total</th>
+                                                <th className="px-5 py-3 text-right">Paid at Settle</th>
+                                                <th className="px-5 py-3">Note</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-100">
+                                            {managerBreakdown.settlements.map((s) => (
+                                                <tr key={s.id} className="hover:bg-slate-50">
+                                                    <td className="px-5 py-3 font-semibold text-slate-800">{s.periodStart} &rarr; {s.periodEnd}</td>
+                                                    <td className="px-5 py-3 text-right">Rs. {s.maintenanceTotal.toLocaleString()} ({s.workedDays}d)</td>
+                                                    <td className="px-5 py-3 text-right">Rs. {s.cutbaseTotal.toLocaleString()} ({s.cutbasePieces} pcs)</td>
+                                                    <td className="px-5 py-3 text-right text-emerald-700 font-semibold">Rs. {s.incentiveTotal.toLocaleString()} ({s.incentivePieces} pcs)</td>
+                                                    <td className="px-5 py-3 text-right font-bold text-slate-900">Rs. {s.grossTotal.toLocaleString()}</td>
+                                                    <td className="px-5 py-3 text-right font-black text-indigo-700">Rs. {s.settlementPaid.toLocaleString()}</td>
+                                                    <td className="px-5 py-3 text-xs text-slate-500">{s.note || '-'}</td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        )}
                     </div>
                 )}
 
@@ -1311,7 +1559,7 @@ const EmployeeManagement: React.FC = () => {
                                         <tr key={log.id} className="hover:bg-gray-50 transition-colors group">
                                             <td className="px-6 py-3 text-gray-500 text-xs">{log.date}</td>
                                             <td className="px-6 py-3">
-                                                <div className="font-bold text-gray-800">{selectedEmployee.type === 'BranchEmployee' ? BRANCH_PIECE_LABEL : log.dressType}</div>
+                                                <div className="font-bold text-gray-800">{log.dressType}</div>
                                                 <div className="text-xs text-gray-500">
                                                     {log.salaryPerHour ? (
                                                         <span>Rate: {log.salaryPerHour}/hr</span>
@@ -1437,7 +1685,7 @@ const EmployeeManagement: React.FC = () => {
                         )}
                         {isPieceBasedEmployee(selectedEmployee.type) && (
                             <div className="flex justify-between text-[10px] mt-1 pt-1 border-t border-dotted border-black statement-split">
-                                <span className="bold uppercase">{selectedEmployee.type === 'BranchEmployee' ? 'Total Piece Count:' : 'Total Dress Count:'}</span>
+                                <span className="bold uppercase">{isBranchManager ? 'Own CutBase Count:' : 'Total Dress Count:'}</span>
                                 <span className="bold statement-amount">{totalDressCount}</span>
                             </div>
                         )}
@@ -1447,6 +1695,30 @@ const EmployeeManagement: React.FC = () => {
 
                     {/* Work Log Summary */}
                     <div className="text-sm">
+                        {isBranchManager && managerBreakdown && (
+                            <div className="mb-2 text-xs">
+                                <div className="bold uppercase mb-1 text-center" style={{ fontSize: '12px' }}>-- Branch Manager Summary --</div>
+                                <div className="flex justify-between statement-split">
+                                    <span>01. Days ({managerBreakdown.workedDaysCount}x{managerBreakdown.perDayRate})</span>
+                                    <span className="bold statement-amount">{managerBreakdown.maintenanceTotal.toFixed(2)}</span>
+                                </div>
+                                <div className="flex justify-between statement-split">
+                                    <span>02. Own CutBase ({managerBreakdown.cutbasePiecesCount} pcs)</span>
+                                    <span className="bold statement-amount">{managerBreakdown.cutbaseTotal.toFixed(2)}</span>
+                                </div>
+                                <div className="flex justify-between statement-split">
+                                    <span>03. Staff Incentive ({managerBreakdown.incentivePiecesCount}x{managerBreakdown.perPieceRate})</span>
+                                    <span className="bold statement-amount">{managerBreakdown.incentiveTotal.toFixed(2)}</span>
+                                </div>
+                                {managerBreakdown.incentiveEmployees.map((empRow) => (
+                                    <div key={empRow.employeeId} className="flex justify-between text-[10px] pl-2 statement-split">
+                                        <span>- {empRow.employeeName} ({empRow.pieces} pcs)</span>
+                                        <span>{empRow.amount.toFixed(2)}</span>
+                                    </div>
+                                ))}
+                                <div className="thin-line"></div>
+                            </div>
+                        )}
                         <div className="bold uppercase mb-2 text-center" style={{ fontSize: '12px' }}>-- Work Log Summary --</div>
                         <div className="flex justify-between bold text-xs uppercase mb-1 statement-split">
                             <span>Description</span>
@@ -1524,7 +1796,7 @@ const EmployeeManagement: React.FC = () => {
                                         <Scissors size={24} />
                                     </div>
                                     <div>
-                                        <h2 className="text-xl font-bold">{selectedEmployee.type === 'BranchEmployee' ? 'Piece Count Breakdown' : 'Dress Count Breakdown'}</h2>
+                                        <h2 className="text-xl font-bold">{isBranchManager ? 'Own CutBase Breakdown' : 'Dress Count Breakdown'}</h2>
                                         <p className="text-indigo-100 text-xs">{selectedEmployee.name}</p>
                                     </div>
                                 </div>
@@ -1540,13 +1812,10 @@ const EmployeeManagement: React.FC = () => {
                                         <p className="text-[10px] font-bold text-indigo-400 uppercase tracking-widest">Total Qty</p>
                                         <p className="text-3xl font-black text-indigo-700">{totalDressCount}</p>
                                     </div>
-                                    {(selectedEmployee.type === 'BranchEmployee'
-                                        ? branchDailySummary.map((entry) => [entry.date, entry.quantity] as const)
-                                        : Object.entries(dressBreakdown)
-                                    ).map(([type, count]) => (
+                                    {Object.entries(dressBreakdown).map(([type, count]) => (
                                         <div key={type} className="bg-gray-50 p-4 rounded-xl border border-gray-100">
                                             <p className="text-[10px] font-bold text-gray-400 uppercase tracking-widest truncate" title={type}>
-                                                {selectedEmployee.type === 'BranchEmployee' ? `Date ${type}` : type}
+                                                {type}
                                             </p>
                                             <p className="text-xl font-bold text-gray-800">{count}</p>
                                         </div>
@@ -1568,32 +1837,24 @@ const EmployeeManagement: React.FC = () => {
                                             <thead className="text-xs text-gray-500 uppercase bg-gray-50 sticky top-0">
                                                 <tr>
                                                     <th className="px-4 py-3">Date</th>
-                                                    <th className="px-4 py-3">{selectedEmployee.type === 'BranchEmployee' ? 'Per Piece' : 'Dress Type'}</th>
-                                                    <th className="px-4 py-3 text-right">{selectedEmployee.type === 'BranchEmployee' ? 'Piece Count' : 'Count'}</th>
+                                                    <th className="px-4 py-3">Dress Type</th>
+                                                    <th className="px-4 py-3 text-right">Count</th>
                                                 </tr>
                                             </thead>
                                             <tbody className="divide-y divide-gray-100">
-                                                {selectedEmployee.type === 'BranchEmployee'
-                                                    ? branchDailySummary.map((entry) => (
-                                                        <tr key={`${entry.date}-${entry.unitPrice}`} className="hover:bg-gray-50 transition-colors">
-                                                            <td className="px-4 py-3 text-gray-500 text-xs font-medium">{entry.date}</td>
-                                                            <td className="px-4 py-3 font-semibold text-gray-800">Rs. {entry.unitPrice.toLocaleString()}</td>
-                                                            <td className="px-4 py-3 text-right font-black text-indigo-600">{entry.quantity}</td>
+                                                {(managerBreakdown ? managerBreakdown.ownCutbaseLogs : filteredWorkLogs)
+                                                    .filter((log) => isPieceBasedEmployee(selectedEmployee.type) && log.dressType !== WORKED_DAY_LABEL)
+                                                    .map(log => (
+                                                        <tr key={log.id} className="hover:bg-gray-50 transition-colors">
+                                                            <td className="px-4 py-3 text-gray-500 text-xs font-medium">{log.date}</td>
+                                                            <td className="px-4 py-3 font-semibold text-gray-800">{log.dressType}</td>
+                                                            <td className="px-4 py-3 text-right font-black text-indigo-600">{log.quantity}</td>
                                                         </tr>
-                                                    ))
-                                                    : filteredWorkLogs
-                                                        .filter(() => isPieceBasedEmployee(selectedEmployee.type))
-                                                        .map(log => (
-                                                            <tr key={log.id} className="hover:bg-gray-50 transition-colors">
-                                                                <td className="px-4 py-3 text-gray-500 text-xs font-medium">{log.date}</td>
-                                                                <td className="px-4 py-3 font-semibold text-gray-800">{log.dressType}</td>
-                                                                <td className="px-4 py-3 text-right font-black text-indigo-600">{log.quantity}</td>
-                                                            </tr>
-                                                        ))}
-                                                {(selectedEmployee.type === 'BranchEmployee' ? branchDailySummary.length === 0 : filteredWorkLogs.filter(() => isPieceBasedEmployee(selectedEmployee.type)).length === 0) && (
+                                                    ))}
+                                                {(managerBreakdown ? managerBreakdown.ownCutbaseLogs : filteredWorkLogs).filter((log) => isPieceBasedEmployee(selectedEmployee.type) && log.dressType !== WORKED_DAY_LABEL).length === 0 && (
                                                     <tr>
                                                         <td colSpan={3} className="px-6 py-10 text-center text-gray-400 italic">
-                                                            {selectedEmployee.type === 'BranchEmployee' ? 'No piece records found for the selected period.' : 'No dress records found for the selected period.'}
+                                                            No dress records found for the selected period.
                                                         </td>
                                                     </tr>
                                                 )}
@@ -1624,24 +1885,42 @@ const EmployeeManagement: React.FC = () => {
     }
 
     // --- List View calculations with filter ---
-    const allWorkLogs = employees.flatMap(e => e.workLogs);
-    const allPayments = employees.flatMap(e => e.salaryPayments);
+    const getEmployeeSummaryMetrics = (emp: Employee) => {
+        if (emp.type === 'BranchEmployee') {
+            const breakdown = computeBranchManagerSalaryBreakdown(emp, employees, today);
+            return {
+                earned: breakdown.grossTotal,
+                paid: breakdown.advancesPaid,
+                pending: breakdown.netPending,
+                dressCount: breakdown.cutbasePiecesCount,
+            };
+        }
+        const empFilteredWorkLogs = emp.workLogs.filter(log => {
+            if (dateFilter.from && log.date < dateFilter.from) return false;
+            if (dateFilter.to && log.date > dateFilter.to) return false;
+            return true;
+        });
+        const empFilteredPayments = emp.salaryPayments.filter(pay => {
+            if (dateFilter.from && pay.date < dateFilter.from) return false;
+            if (dateFilter.to && pay.date > dateFilter.to) return false;
+            return true;
+        });
+        const earned = calculateTotalEarnings(empFilteredWorkLogs);
+        const paid = calculateTotalPaid(empFilteredPayments);
+        const isPieceBased = isPieceBasedEmployee(emp.type);
+        const dressCount = isPieceBased ? empFilteredWorkLogs.reduce((sum, log) => sum + log.quantity, 0) : 0;
+        return {
+            earned,
+            paid,
+            pending: earned - paid,
+            dressCount,
+        };
+    };
 
-    const filteredAllWorkLogs = allWorkLogs.filter(log => {
-        if (dateFilter.from && log.date < dateFilter.from) return false;
-        if (dateFilter.to && log.date > dateFilter.to) return false;
-        return true;
-    });
-
-    const filteredAllPayments = allPayments.filter(pay => {
-        if (dateFilter.from && pay.date < dateFilter.from) return false;
-        if (dateFilter.to && pay.date > dateFilter.to) return false;
-        return true;
-    });
-
-    const allEmployeesTotalEarnings = calculateTotalEarnings(filteredAllWorkLogs);
-    const allEmployeesTotalPaid = calculateTotalPaid(filteredAllPayments);
-    const allEmployeesPending = allEmployeesTotalEarnings - allEmployeesTotalPaid;
+    const allEmployeesMetrics = employees.map(getEmployeeSummaryMetrics);
+    const allEmployeesTotalEarnings = allEmployeesMetrics.reduce((sum, m) => sum + m.earned, 0);
+    const allEmployeesTotalPaid = allEmployeesMetrics.reduce((sum, m) => sum + m.paid, 0);
+    const allEmployeesPending = allEmployeesMetrics.reduce((sum, m) => sum + m.pending, 0);
 
     return (
         <div className="space-y-6">
@@ -1832,20 +2111,7 @@ const EmployeeManagement: React.FC = () => {
 
             <div className="space-y-4 md:hidden">
                 {filteredEmployees.length > 0 ? filteredEmployees.map((emp) => {
-                    const empFilteredWorkLogs = emp.workLogs.filter(log => {
-                        if (dateFilter.from && log.date < dateFilter.from) return false;
-                        if (dateFilter.to && log.date > dateFilter.to) return false;
-                        return true;
-                    });
-                    const empFilteredPayments = emp.salaryPayments.filter(pay => {
-                        if (dateFilter.from && pay.date < dateFilter.from) return false;
-                        if (dateFilter.to && pay.date > dateFilter.to) return false;
-                        return true;
-                    });
-                    const earned = calculateTotalEarnings(empFilteredWorkLogs);
-                    const paid = calculateTotalPaid(empFilteredPayments);
-                    const pending = earned - paid;
-                    const dressCount = isPieceBasedEmployee(emp.type) ? empFilteredWorkLogs.reduce((sum, log) => sum + log.quantity, 0) : 0;
+                    const { earned, paid, pending, dressCount } = getEmployeeSummaryMetrics(emp);
 
                     return (
                         <div key={emp.id} className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
@@ -1904,25 +2170,9 @@ const EmployeeManagement: React.FC = () => {
                     </thead>
                     <tbody className="divide-y divide-gray-100">
                         {filteredEmployees.map(emp => {
-                            const empFilteredWorkLogs = emp.workLogs.filter(log => {
-                                if (dateFilter.from && log.date < dateFilter.from) return false;
-                                if (dateFilter.to && log.date > dateFilter.to) return false;
-                                return true;
-                            });
-                            const empFilteredPayments = emp.salaryPayments.filter(pay => {
-                                if (dateFilter.from && pay.date < dateFilter.from) return false;
-                                if (dateFilter.to && pay.date > dateFilter.to) return false;
-                                return true;
-                            });
-
-                            const earned = calculateTotalEarnings(empFilteredWorkLogs);
-                            const paid = calculateTotalPaid(empFilteredPayments);
-                            const pending = earned - paid;
-                            // Default to CutBase if type is missing (legacy records)
+                            const { earned, paid, pending, dressCount: rawDressCount } = getEmployeeSummaryMetrics(emp);
                             const isPieceBased = isPieceBasedEmployee(emp.type);
-                            const dressCount = isPieceBased 
-                                ? empFilteredWorkLogs.reduce((sum, log) => sum + log.quantity, 0)
-                                : '-';
+                            const dressCount = isPieceBased ? rawDressCount : '-';
 
                             return (
                                 <tr key={emp.id} className="hover:bg-gray-50 transition-colors">
@@ -2007,7 +2257,7 @@ const EmployeeManagement: React.FC = () => {
                                 >
                                     <option value="CutBase">Cut Base Salary (Piece Rate)</option>
                                     <option value="HourBase">Hour Base Salary</option>
-                                    <option value="BranchEmployee">Branch Employee</option>
+                                    <option value="BranchEmployee">Branch Manager</option>
                                 </select>
                             </div>
                             <div>
@@ -2026,7 +2276,7 @@ const EmployeeManagement: React.FC = () => {
                             {newEmployee.type === 'BranchEmployee' && (
                                 <>
                                     <div>
-                                        <label className="block text-sm font-medium text-gray-700">Piece Count Source Branch</label>
+                                        <label className="block text-sm font-medium text-gray-700">Managed Branch (CutBase Incentive Source)</label>
                                         <select
                                             value={newEmployee.salarySourceBranchId}
                                             onChange={e => setNewEmployee({ ...newEmployee, salarySourceBranchId: e.target.value })}
@@ -2038,26 +2288,8 @@ const EmployeeManagement: React.FC = () => {
                                             ))}
                                         </select>
                                     </div>
-                                    <div className="grid grid-cols-2 gap-3">
-                                        <div>
-                                            <label className="block text-sm font-medium text-gray-700">Per Piece Amount</label>
-                                            <input
-                                                type="number"
-                                                value={newEmployee.branchPieceRate}
-                                                onChange={e => setNewEmployee({ ...newEmployee, branchPieceRate: e.target.value })}
-                                                className="mt-1 w-full border rounded-md px-3 py-2"
-                                                placeholder="0.00"
-                                            />
-                                        </div>
-                                        <div>
-                                            <label className="block text-sm font-medium text-gray-700">Effective From</label>
-                                            <input
-                                                type="date"
-                                                value={newEmployee.branchPieceRateEffectiveFrom}
-                                                onChange={e => setNewEmployee({ ...newEmployee, branchPieceRateEffectiveFrom: e.target.value })}
-                                                className="mt-1 w-full border rounded-md px-3 py-2"
-                                            />
-                                        </div>
+                                    <div className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2.5 text-xs text-indigo-800">
+                                        <span className="font-bold">Manager Salary Rates:</span> Configure Per Day Amount &amp; Per Piece Incentive under <span className="font-bold">Branches &amp; Users &rarr; Price Control Section</span>.
                                     </div>
                                 </>
                             )}
@@ -2160,6 +2392,111 @@ const EmployeeManagement: React.FC = () => {
                                     {attendanceActionId ? 'Saving...' : attendanceModalState.action === 'check-in' ? 'Confirm Check-In' : 'Confirm Check-Out'}
                                 </button>
                             </div>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {isSettleModalOpen && isBranchManager && managerBreakdown && (
+                <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 print:hidden">
+                    <div className="w-full max-w-lg rounded-2xl bg-white p-6 shadow-2xl">
+                        <div className="mb-4 flex items-center justify-between border-b border-slate-100 pb-3">
+                            <div>
+                                <h2 className="text-xl font-bold text-slate-900">Pay &amp; Renew Weekly Salary</h2>
+                                <p className="text-xs text-slate-500">
+                                    Branch Manager: <span className="font-bold text-slate-700">{selectedEmployee.name}</span>
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setIsSettleModalOpen(false)}
+                                className="rounded-full p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+                            >
+                                <X size={20} />
+                            </button>
+                        </div>
+
+                        <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm">
+                            <div className="flex justify-between">
+                                <span className="text-slate-600">01. Worked Days ({managerBreakdown.workedDaysCount}d &times; Rs. {managerBreakdown.perDayRate})</span>
+                                <span className="font-bold text-slate-900">Rs. {managerBreakdown.maintenanceTotal.toLocaleString()}</span>
+                            </div>
+                            <div className="flex justify-between">
+                                <span className="text-slate-600">02. Own CutBase Salary ({managerBreakdown.cutbasePiecesCount} pcs)</span>
+                                <span className="font-bold text-slate-900">Rs. {managerBreakdown.cutbaseTotal.toLocaleString()}</span>
+                            </div>
+                            <div className="flex justify-between">
+                                <span className="text-slate-600">03. Branch Staff Incentive ({managerBreakdown.incentivePiecesCount} pcs &times; Rs. {managerBreakdown.perPieceRate})</span>
+                                <span className="font-bold text-slate-900">Rs. {managerBreakdown.incentiveTotal.toLocaleString()}</span>
+                            </div>
+                            <div className="border-t border-slate-200 pt-2 flex justify-between font-bold text-slate-900">
+                                <span>Gross Weekly Total</span>
+                                <span>Rs. {managerBreakdown.grossTotal.toLocaleString()}</span>
+                            </div>
+                            <div className="flex justify-between text-emerald-700">
+                                <span>Less Advances Already Paid</span>
+                                <span>- Rs. {managerBreakdown.advancesPaid.toLocaleString()}</span>
+                            </div>
+                            <div className="border-t border-slate-300 pt-2 flex justify-between text-base font-black text-indigo-700">
+                                <span>Net Salary Payable</span>
+                                <span>Rs. {managerBreakdown.netPending.toLocaleString()}</span>
+                            </div>
+                        </div>
+
+                        <div className="mt-4 space-y-3">
+                            <div className="grid grid-cols-2 gap-3">
+                                <div>
+                                    <label className="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-500">Settlement Payout (Rs.)</label>
+                                    <input
+                                        type="number"
+                                        min="0"
+                                        step="0.01"
+                                        value={settleForm.amount}
+                                        onChange={(e) => setSettleForm((prev) => ({ ...prev, amount: e.target.value }))}
+                                        className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm font-bold text-indigo-700"
+                                    />
+                                </div>
+                                <div>
+                                    <label className="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-500">Payment Date</label>
+                                    <input
+                                        type="date"
+                                        value={settleForm.date}
+                                        onChange={(e) => setSettleForm((prev) => ({ ...prev, date: e.target.value }))}
+                                        className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                                    />
+                                </div>
+                            </div>
+                            <div>
+                                <label className="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-500">Note</label>
+                                <input
+                                    type="text"
+                                    value={settleForm.note}
+                                    onChange={(e) => setSettleForm((prev) => ({ ...prev, note: e.target.value }))}
+                                    className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                                    placeholder="Weekly Salary Paid"
+                                />
+                            </div>
+                            <p className="text-xs text-slate-500">
+                                Confirming marks this week&apos;s salary as paid and resets Worked Days, Own CutBase, and Branch Incentive counters to 0 for the new cycle.
+                            </p>
+                        </div>
+
+                        <div className="mt-5 flex justify-end gap-3 border-t border-slate-100 pt-4">
+                            <button
+                                type="button"
+                                onClick={() => setIsSettleModalOpen(false)}
+                                className="rounded-xl border border-slate-200 px-4 py-2.5 text-xs font-bold text-slate-600 hover:bg-slate-50"
+                            >
+                                Cancel
+                            </button>
+                            <button
+                                type="button"
+                                disabled={isSettlingWeek}
+                                onClick={() => void handleConfirmWeeklySettlement()}
+                                className="rounded-xl bg-indigo-600 px-5 py-2.5 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
+                            >
+                                {isSettlingWeek ? 'Settling...' : 'Confirm Pay & Renew Week'}
+                            </button>
                         </div>
                     </div>
                 </div>
