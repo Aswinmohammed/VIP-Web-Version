@@ -42,6 +42,82 @@ import {
 const API_BASE = '/api/v1';
 const API_TIMEOUT_MS = 60000;
 
+export class ApiHttpError extends Error {
+  status: number;
+  isAuthError: boolean;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiHttpError';
+    this.status = status;
+    this.isAuthError = status === 401;
+  }
+}
+
+export function isAuthenticationError(error: unknown): boolean {
+  if (error instanceof ApiHttpError) {
+    return error.isAuthError;
+  }
+  if (error instanceof Error) {
+    return /session has expired|invalid refresh token|invalid token|not authenticated|unauthorized/i.test(error.message);
+  }
+  return false;
+}
+
+type RefreshedSession = {
+  accessToken: string;
+  refreshToken: string;
+  currentUser: CurrentUser;
+};
+
+type CloudAuthSession = {
+  accessToken: string | null;
+  refreshToken: string | null;
+  onTokensRefreshed?: (session: RefreshedSession) => void;
+  onAuthExpired?: () => void;
+};
+
+const cloudAuthSession: CloudAuthSession = {
+  accessToken: null,
+  refreshToken: null,
+};
+
+let inFlightRefreshPromise: Promise<RefreshedSession> | null = null;
+
+export function configureCloudAuthSession(config: {
+  accessToken: string | null;
+  refreshToken: string | null;
+  onTokensRefreshed?: (session: RefreshedSession) => void;
+  onAuthExpired?: () => void;
+}): void {
+  cloudAuthSession.accessToken = config.accessToken;
+  cloudAuthSession.refreshToken = config.refreshToken;
+  cloudAuthSession.onTokensRefreshed = config.onTokensRefreshed;
+  cloudAuthSession.onAuthExpired = config.onAuthExpired;
+}
+
+export function clearCloudAuthSession(): void {
+  cloudAuthSession.accessToken = null;
+  cloudAuthSession.refreshToken = null;
+  cloudAuthSession.onTokensRefreshed = undefined;
+  cloudAuthSession.onAuthExpired = undefined;
+  inFlightRefreshPromise = null;
+}
+
+function isTransientNetworkError(error: unknown): boolean {
+  if (!(error instanceof Error)) {
+    return false;
+  }
+  return error instanceof TypeError || /failed to fetch|networkerror|load failed|network request failed/i.test(error.message);
+}
+
+function normalizeNetworkError(error: unknown): Error {
+  if (isTransientNetworkError(error)) {
+    return new Error('Unable to reach the server. Please check your connection and try again.');
+  }
+  return error instanceof Error ? error : new Error('Unexpected network error');
+}
+
 type LoginPayload = {
   tenantCode: string;
   username: string;
@@ -515,19 +591,87 @@ type ApiSmsCampaign = {
 };
 
 function jsonHeaders(token?: string | null): HeadersInit {
+  const effectiveToken = token && cloudAuthSession.accessToken && token !== cloudAuthSession.accessToken
+    ? cloudAuthSession.accessToken
+    : token;
   return {
     'Content-Type': 'application/json',
-    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(effectiveToken ? { Authorization: `Bearer ${effectiveToken}` } : {}),
   };
 }
 
-async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
+function withUpdatedBearerHeader(init: RequestInit, token: string): RequestInit {
+  const headers = new Headers(init.headers || {});
+  if (headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+  return {
+    ...init,
+    headers,
+  };
+}
+
+function hasAuthorizationHeader(init: RequestInit): boolean {
+  if (!init.headers) {
+    return false;
+  }
+  return new Headers(init.headers).has('Authorization');
+}
+
+export async function refreshCloudSession(): Promise<RefreshedSession | null> {
+  if (!cloudAuthSession.refreshToken) {
+    return null;
+  }
+  if (inFlightRefreshPromise) {
+    return inFlightRefreshPromise;
+  }
+
+  const refreshToken = cloudAuthSession.refreshToken;
+  inFlightRefreshPromise = (async () => {
+    let response: Response;
+    try {
+      response = await fetchWithTimeout('/auth/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh_token: refreshToken }),
+      });
+    } catch (error) {
+      throw normalizeNetworkError(error);
+    }
+
+    if (!response.ok) {
+      if (response.status === 401 || response.status === 403) {
+        const expireCallback = cloudAuthSession.onAuthExpired;
+        cloudAuthSession.accessToken = null;
+        cloudAuthSession.refreshToken = null;
+        expireCallback?.();
+        throw new ApiHttpError('Your session has expired. Please log in again.', response.status);
+      }
+      throw new ApiHttpError('Unable to refresh session right now.', response.status);
+    }
+
+    const data = (await response.json()) as TokenResponse;
+    const nextSession: RefreshedSession = {
+      accessToken: data.access_token,
+      refreshToken: data.refresh_token,
+      currentUser: toCurrentUser(data.user),
+    };
+    cloudAuthSession.accessToken = nextSession.accessToken;
+    cloudAuthSession.refreshToken = nextSession.refreshToken;
+    cloudAuthSession.onTokensRefreshed?.(nextSession);
+    return nextSession;
+  })().finally(() => {
+    inFlightRefreshPromise = null;
+  });
+
+  return inFlightRefreshPromise;
+}
+
+async function fetchWithTimeout(path: string, init: RequestInit): Promise<Response> {
   const controller = new AbortController();
   const timeoutId = window.setTimeout(() => controller.abort(), API_TIMEOUT_MS);
-
-  let response: Response;
   try {
-    response = await fetch(`${API_BASE}${path}`, {
+    return await fetch(`${API_BASE}${path}`, {
       ...init,
       signal: init.signal || controller.signal,
     });
@@ -538,6 +682,44 @@ async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
     throw error;
   } finally {
     window.clearTimeout(timeoutId);
+  }
+}
+
+async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const method = (init.method || 'GET').toUpperCase();
+  const canRetryNetwork = method === 'GET' || method === 'HEAD';
+
+  let requestInit = init;
+  if (cloudAuthSession.accessToken && hasAuthorizationHeader(requestInit)) {
+    requestInit = withUpdatedBearerHeader(requestInit, cloudAuthSession.accessToken);
+  }
+
+  let response: Response;
+  try {
+    try {
+      response = await fetchWithTimeout(path, requestInit);
+    } catch (firstError) {
+      if (!canRetryNetwork || !isTransientNetworkError(firstError)) {
+        throw normalizeNetworkError(firstError);
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, 450));
+      response = await fetchWithTimeout(path, requestInit);
+    }
+  } catch (error) {
+    throw normalizeNetworkError(error);
+  }
+
+  if (
+    response.status === 401
+    && path !== '/auth/login'
+    && path !== '/auth/refresh'
+    && hasAuthorizationHeader(requestInit)
+    && cloudAuthSession.refreshToken
+  ) {
+    const refreshed = await refreshCloudSession();
+    if (refreshed?.accessToken) {
+      response = await fetchWithTimeout(path, withUpdatedBearerHeader(requestInit, refreshed.accessToken));
+    }
   }
 
   if (!response.ok) {
@@ -553,27 +735,28 @@ async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
     if (typeof payload?.detail === 'string') {
       if (response.status >= 500 && payload.detail.toLowerCase() === 'internal server error') {
         const requestId = typeof payload.request_id === 'string' ? payload.request_id : response.headers.get('X-Request-ID');
-        throw new Error(
+        throw new ApiHttpError(
           requestId
             ? `The server hit an unexpected error. Please try again, then report this reference ID: ${requestId}`
             : 'The server hit an unexpected error. Please try again or contact support.',
+          response.status,
         );
       }
-      throw new Error(payload.detail);
+      throw new ApiHttpError(payload.detail, response.status);
     }
     if (Array.isArray(payload?.errors)) {
-      throw new Error(`Invalid request (${response.status}). Please check the entered data.`);
+      throw new ApiHttpError(`Invalid request (${response.status}). Please check the entered data.`, response.status);
     }
     if ([502, 503, 504].includes(response.status)) {
-      throw new Error('The server is temporarily unavailable. Please try again shortly.');
+      throw new ApiHttpError('The server is temporarily unavailable. Please try again shortly.', response.status);
     }
     if (looksLikeHtml) {
-      throw new Error('The server returned an unexpected response. Please try again shortly.');
+      throw new ApiHttpError('The server returned an unexpected response. Please try again shortly.', response.status);
     }
     if (response.status >= 500) {
-      throw new Error('The server could not complete this request. Please try again shortly.');
+      throw new ApiHttpError('The server could not complete this request. Please try again shortly.', response.status);
     }
-    throw new Error(text || `API request failed with ${response.status}`);
+    throw new ApiHttpError(text || `API request failed with ${response.status}`, response.status);
   }
   if (response.status === 204) {
     return undefined as T;

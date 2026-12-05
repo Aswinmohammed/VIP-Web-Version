@@ -5,6 +5,8 @@ import Login from './components/Login';
 import { AppContext } from './context/AppContext';
 import { AccessArea, Branch, CurrentUser, Customer, DressCatalogItem, Employee, Expense, InventoryItem, MaterialSale, Order, OrderAction, Page, SalaryPayment, Settings, Supplier, SupplierPayment, SupplierPurchase, WorkLog } from './types';
 import {
+  clearCloudAuthSession,
+  configureCloudAuthSession,
   createCloudEmployee,
   createCloudEmployeeSalaryPayment,
   clearCloudEmployeeSalaryDetails,
@@ -41,7 +43,9 @@ import {
   fetchCloudMaterialSales,
   fetchCloudSuppliers,
   getCloudInvoiceUrl,
+  isAuthenticationError,
   loginToCloud,
+  refreshCloudSession,
   updateCloudEmployee,
   updateCloudEmployeeSalaryPayment,
   updateCloudEmployeeWorkLog,
@@ -179,6 +183,7 @@ const App: React.FC = () => {
 
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
   const [accessToken, setAccessToken] = useState<string | null>(null);
+  const [refreshToken, setRefreshToken] = useState<string | null>(null);
   const [branches, setBranches] = useState<Branch[]>([]);
   const [dressPrices, setDressPrices] = useState<DressCatalogItem[]>([]);
   const [activeBranchId, setActiveBranchId] = useState<string>('all');
@@ -200,6 +205,7 @@ const App: React.FC = () => {
   const [pageLoadingLabel, setPageLoadingLabel] = useState('Loading data...');
 
   const accessTokenRef = useRef<string | null>(null);
+  const refreshTokenRef = useRef<string | null>(null);
   const activeBranchIdRef = useRef<string>('all');
   const currentUserRef = useRef<CurrentUser | null>(null);
   const currentBranchRef = useRef<Branch | null>(null);
@@ -243,9 +249,10 @@ const App: React.FC = () => {
 
   useEffect(() => {
     accessTokenRef.current = accessToken;
+    refreshTokenRef.current = refreshToken;
     activeBranchIdRef.current = activeBranchId;
     currentUserRef.current = currentUser;
-  }, [accessToken, activeBranchId, currentUser]);
+  }, [accessToken, refreshToken, activeBranchId, currentUser]);
 
   useEffect(() => {
     customersRef.current = customers;
@@ -354,7 +361,11 @@ const App: React.FC = () => {
   ), []);
 
   const clearSession = useCallback(() => {
+    clearCloudAuthSession();
+    accessTokenRef.current = null;
+    refreshTokenRef.current = null;
     setAccessToken(null);
+    setRefreshToken(null);
     setCurrentUser(null);
     setIsInitialCloudLoadComplete(false);
     setIsPageLoading(false);
@@ -391,6 +402,23 @@ const App: React.FC = () => {
     setEmployeesState([]);
     setSuppliersState([]);
   }, [clearPendingCollectionSync]);
+
+  const attachCloudAuthSession = useCallback((nextAccessToken: string | null, nextRefreshToken: string | null) => {
+    configureCloudAuthSession({
+      accessToken: nextAccessToken,
+      refreshToken: nextRefreshToken,
+      onTokensRefreshed: (nextSession) => {
+        accessTokenRef.current = nextSession.accessToken;
+        refreshTokenRef.current = nextSession.refreshToken;
+        setAccessToken(nextSession.accessToken);
+        setRefreshToken(nextSession.refreshToken);
+        setCurrentUser(nextSession.currentUser);
+      },
+      onAuthExpired: () => {
+        clearSession();
+      },
+    });
+  }, [clearSession]);
 
   const resolveWritableBranchId = useCallback((branchId?: string) => {
     const actor = currentUserRef.current;
@@ -1964,7 +1992,7 @@ const App: React.FC = () => {
     try {
       const [loadedBranches] = await Promise.all([
         ensureBranchesLoaded(),
-        loadDressPrices(isSilent || !dressPricesLoadedRef.current),
+        loadDressPrices(!isSilent || !dressPricesLoadedRef.current),
       ]);
       const resolvedScope = resolveBranchScope(loadedBranches);
 
@@ -1978,9 +2006,20 @@ const App: React.FC = () => {
       }
       await loadPageDatasets(page, resolvedScope, { silent: isSilent });
     } catch (error) {
-      console.error('Cloud bootstrap failed:', error);
+      if (isAuthenticationError(error)) {
+        console.warn('Cloud session expired:', error);
+        window.alert(getErrorMessage(error));
+        clearSession();
+        return;
+      }
+
+      if (isSilent) {
+        console.warn('Background cloud sync skipped:', error);
+        return;
+      }
+
+      console.error('Cloud refresh failed:', error);
       window.alert(getErrorMessage(error));
-      clearSession();
     } finally {
       isDataLoadingRef.current = false;
       if (!isSilent) {
@@ -2002,6 +2041,29 @@ const App: React.FC = () => {
       void refreshCloudData();
     }
   }, [isBooting, accessToken, currentUser, activeBranchId, page, refreshCloudData]);
+
+  useEffect(() => {
+    if (!accessToken || !currentUser) {
+      return;
+    }
+
+    attachCloudAuthSession(accessToken, refreshToken);
+  }, [accessToken, attachCloudAuthSession, currentUser, refreshToken]);
+
+  useEffect(() => {
+    if (!accessToken || !refreshToken || !currentUser) {
+      return;
+    }
+
+    const REFRESH_INTERVAL_MS = 45 * 60 * 1000;
+    const keepAliveId = window.setInterval(() => {
+      void refreshCloudSession().catch((err) => {
+        console.warn('Proactive token refresh failed:', err);
+      });
+    }, REFRESH_INTERVAL_MS);
+
+    return () => window.clearInterval(keepAliveId);
+  }, [accessToken, currentUser, refreshToken]);
 
   useEffect(() => {
     if (!accessToken || !currentUser) {
@@ -2052,14 +2114,18 @@ const App: React.FC = () => {
       isInitialCloudLoadCompleteRef.current = false;
       setIsInitialCloudLoadComplete(false);
       setIsPageLoading(false);
+      accessTokenRef.current = session.accessToken;
+      refreshTokenRef.current = session.refreshToken;
+      attachCloudAuthSession(session.accessToken, session.refreshToken);
       setAccessToken(session.accessToken);
+      setRefreshToken(session.refreshToken);
       setCurrentUser(session.currentUser);
       setActiveBranchId(nextBranchId);
       setPage('Orders');
     } finally {
       setIsAuthenticating(false);
     }
-  }, []);
+  }, [attachCloudAuthSession]);
 
   const handleLogout = useCallback(() => {
     clearSession();
