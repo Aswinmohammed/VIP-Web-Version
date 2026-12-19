@@ -3,6 +3,7 @@ import {
   Employee,
   ManagerSettlement,
   ManagerSettlementIncentiveBreakdown,
+  Order,
   SalaryPayment,
   WorkLog,
 } from '../types';
@@ -33,6 +34,9 @@ export interface BranchManagerSalaryBreakdown {
   incentiveEmployees: ManagerSettlementIncentiveBreakdown[];
   incentivePiecesCount: number;
   incentiveTotal: number;
+  orderCount: number;
+  perOrderRate: number;
+  orderIncentiveTotal: number;
   grossTotal: number;
   activePayments: SalaryPayment[];
   advancesPaid: number;
@@ -163,6 +167,7 @@ export function computeBranchManagerSalaryBreakdown(
   manager: Employee,
   allEmployees: Employee[],
   referenceDate: string,
+  orders: Order[] = [],
 ): BranchManagerSalaryBreakdown {
   const settlements = getSortedSettlements(manager);
   const latestSettlement = settlements[0] || null;
@@ -252,7 +257,12 @@ export function computeBranchManagerSalaryBreakdown(
     incentiveEmployees.reduce((sum, entry) => sum + entry.amount, 0).toFixed(2),
   );
 
-  const grossTotal = Number((maintenanceTotal + cutbaseTotal + incentiveTotal).toFixed(2));
+  const orderCount = orders.filter((order) =>
+    order.branchId === manager.branchId && isRecordInActiveManagerCycle(order.orderDate, undefined, manager),
+  ).length;
+  const perOrderRate = Number(manager.managerOrderRate || 0);
+  const orderIncentiveTotal = Number((orderCount * perOrderRate).toFixed(2));
+  const grossTotal = Number((maintenanceTotal + cutbaseTotal + incentiveTotal + orderIncentiveTotal).toFixed(2));
 
   const activePayments = (manager.salaryPayments || []).filter((pay) =>
     isRecordInActiveManagerCycle(pay.date, pay.timestamp, manager),
@@ -299,6 +309,9 @@ export function computeBranchManagerSalaryBreakdown(
     incentiveEmployees,
     incentivePiecesCount,
     incentiveTotal,
+    orderCount,
+    perOrderRate,
+    orderIncentiveTotal,
     grossTotal,
     activePayments,
     advancesPaid,

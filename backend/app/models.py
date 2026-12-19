@@ -408,6 +408,7 @@ class Employee(UUIDPrimaryKeyMixin, TimestampMixin, BranchScopedMixin, LegacyIdM
     piece_rates: Mapped[dict[str, float] | None] = mapped_column(JSON, nullable=True)
     branch_piece_rate_history: Mapped[list[dict[str, object]] | None] = mapped_column(JSON, nullable=True)
     manager_daily_rate_history: Mapped[list[dict[str, object]] | None] = mapped_column(JSON, nullable=True)
+    manager_order_rate: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0.00"), nullable=False)
     manager_settlements: Mapped[list[dict[str, object]] | None] = mapped_column(JSON, nullable=True)
     joined_date: Mapped[date | None] = mapped_column(Date, nullable=True)
 

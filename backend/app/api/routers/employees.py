@@ -94,6 +94,9 @@ def _normalize_manager_settlements(settlements: list[object] | None) -> list[dic
                 "incentive_pieces": int(getattr(entry, "incentive_pieces", 0) or 0),
                 "per_piece_rate": float(getattr(entry, "per_piece_rate", 0) or 0),
                 "incentive_total": float(getattr(entry, "incentive_total", 0) or 0),
+                "order_count": int(getattr(entry, "order_count", 0) or 0),
+                "per_order_rate": float(getattr(entry, "per_order_rate", 0) or 0),
+                "order_incentive_total": float(getattr(entry, "order_incentive_total", 0) or 0),
                 "incentive_breakdown": breakdown,
                 "gross_total": float(getattr(entry, "gross_total", 0) or 0),
                 "advances_paid": float(getattr(entry, "advances_paid", 0) or 0),
@@ -402,6 +405,7 @@ def create_employee(
         piece_rates=_normalize_piece_rates(payload.piece_rates),
         branch_piece_rate_history=_normalize_rate_history(payload.branch_piece_rate_history),
         manager_daily_rate_history=_normalize_rate_history(payload.manager_daily_rate_history),
+        manager_order_rate=payload.manager_order_rate,
         manager_settlements=_normalize_manager_settlements(payload.manager_settlements),
         joined_date=payload.joined_date,
     )
@@ -433,6 +437,7 @@ def update_employee(
     employee.piece_rates = _normalize_piece_rates(payload.piece_rates)
     employee.branch_piece_rate_history = _normalize_rate_history(payload.branch_piece_rate_history)
     employee.manager_daily_rate_history = _normalize_rate_history(payload.manager_daily_rate_history)
+    employee.manager_order_rate = payload.manager_order_rate
     employee.manager_settlements = _normalize_manager_settlements(payload.manager_settlements)
     employee.joined_date = payload.joined_date
     _replace_employee_children(db, actor, employee, payload)

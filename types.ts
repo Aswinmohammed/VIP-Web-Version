@@ -389,6 +389,9 @@ export interface ManagerSettlement {
   incentivePieces: number;
   perPieceRate: number;
   incentiveTotal: number;
+  orderCount?: number;
+  perOrderRate?: number;
+  orderIncentiveTotal?: number;
   incentiveBreakdown: ManagerSettlementIncentiveBreakdown[];
   grossTotal: number;
   advancesPaid: number;
@@ -409,6 +412,7 @@ export interface Employee {
   pieceRates?: Record<string, number>;
   branchPieceRateHistory?: BranchPieceRate[];
   managerDailyRateHistory?: BranchPieceRate[];
+  managerOrderRate?: number;
   managerSettlements?: ManagerSettlement[];
   workLogs: WorkLog[];
   salaryPayments: SalaryPayment[];

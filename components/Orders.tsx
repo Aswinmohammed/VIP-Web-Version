@@ -4,12 +4,13 @@ import { AppContext } from '../context/AppContext';
 import { Order, Page, OrderItem, Measurement } from '../types';
 import { PlusCircle, Search, Eye, Edit, Trash2, Scissors, X, Printer, CheckSquare, Download, Loader2, StickyNote, Filter, Phone, Package, PhoneCall, Copy, Check, BellRing, MessageSquare, Send, Tag } from 'lucide-react';
 import DressQuantityTracker from './DressQuantityTracker';
-import { fetchCloudOrder, fetchProductionNotifications, fetchCloudOrderSearch, sendCloudOrderSms, sendCloudPackedOrdersSms } from '../utils/cloudApi';
+import { fetchCloudOrder, fetchCloudOrders, fetchProductionNotifications, fetchCloudOrderSearch, sendCloudOrderSms, sendCloudPackedOrdersSms } from '../utils/cloudApi';
 import AdminFilterBar from './AdminFilterBar';
 import { downloadDataUri } from '../utils/downloads';
 import { calculateOrderTotals } from '../utils/orderUtils';
 import { printLabel } from '../utils/labelPrinter';
 import { loadHtml2Canvas, loadJsPDF } from '../utils/pdfLoaders';
+import { isDueTomorrowInProgress } from '../utils/orderFeatureUtils';
 
 const OWNER_CONTACT_PHONE = '077 777 0811';
 const OWNER_CONTACT_INDENT = '                             ';
@@ -1141,19 +1142,39 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
       ? (activeBranchId === 'all' ? undefined : activeBranchId)
       : (activeBranchId || undefined);
 
-    fetchCloudOrderSearch(accessToken, orderDataBranchFilter, {
-      // Emergency is a boolean flag — send no status_filter so we get all, then filter client-side
-      statusFilter: statusFilter !== 'Emergency' ? (statusFilter as Order['status'] | 'All') : 'All',
+    const searchFilters = {
       search: debouncedSearchTerm || undefined,
       fromDate: fromDate || undefined,
       toDate: toDate || undefined,
-    })
+    };
+    const loadResults = async (): Promise<Order[]> => {
+      if (statusFilter !== 'Emergency' && statusFilter !== 'Urgent') {
+        return fetchCloudOrderSearch(accessToken, orderDataBranchFilter, {
+          ...searchFilters, statusFilter: statusFilter as Order['status'] | 'All',
+        });
+      }
+      // Fetch every page before applying the local emergency or due-date condition.
+      const results: Order[] = [];
+      const limit = 1000;
+      while (!cancelled) {
+        const page = await fetchCloudOrders(accessToken, orderDataBranchFilter, {
+          ...searchFilters, statusFilter: statusFilter === 'Urgent' ? 'In Progress' : undefined,
+          limit, offset: results.length,
+        });
+        results.push(...page);
+        if (page.length < limit) break;
+      }
+      return results;
+    };
+    loadResults()
       .then((results) => {
         if (cancelled) return;
-        // Apply Emergency pseudo-filter client-side (exclude Delivered and Packed — emergency mark is cleared for those)
+        // These filters depend on client-side order fields, so apply them after search.
         const filtered = statusFilter === 'Emergency'
           ? results.filter((o) => o.emergency && o.status !== 'Delivered' && o.status !== 'Packed' && o.status !== 'Due')
-          : results;
+          : statusFilter === 'Urgent'
+            ? results.filter(isDueTomorrowInProgress)
+            : results;
         setSearchResults(filtered);
         setIsSearching(false);
       })
@@ -1374,6 +1395,7 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
     { label: 'Cancelled', value: 'Cancelled' },
     { label: 'Due Orders', value: 'Due' },
     { label: 'Emergency Orders', value: 'Emergency' },
+    { label: 'Due Tomorrow (In Progress)', value: 'Urgent' },
   ];
 
   // ── Emergency Orders PDF ─────────────────────────────────────────────────
@@ -1599,6 +1621,7 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
               <div className="rounded-xl bg-slate-50 p-3">
                 <p className="text-[11px] font-black uppercase tracking-widest text-slate-400">Due Date</p>
                 <p className="mt-1 font-semibold text-slate-700">{order.dueDate || '-'}</p>
+                {isDueTomorrowInProgress(order) && <span className="mt-1 inline-flex rounded bg-red-100 px-2 py-1 text-xs font-bold text-red-700">Emergency</span>}
               </div>
               <div className="rounded-xl bg-slate-50 p-3">
                 <p className="text-[11px] font-black uppercase tracking-widest text-slate-400">Total</p>
@@ -1675,7 +1698,7 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
                     <div className="text-emerald-600 font-bold text-[13px]">{formatPhoneNumber(getCustomerPhone(order))}</div>
                   </td>
                   <td className="px-6 py-4 text-gray-500">{order.orderDate}</td>
-                  <td className="px-6 py-4 text-gray-500">{order.dueDate || '-'}{order.emergency && order.status !== 'Delivered' && order.status !== 'Packed' && order.status !== 'Due' && <span className="ml-2 px-2 py-1 bg-red-100 text-red-700 rounded text-xs font-bold">Emergency</span>}</td>
+                  <td className="px-6 py-4 text-gray-500">{order.dueDate || '-'}{((order.emergency && order.status !== 'Delivered' && order.status !== 'Packed' && order.status !== 'Due') || isDueTomorrowInProgress(order)) && <span className="ml-2 px-2 py-1 bg-red-100 text-red-700 rounded text-xs font-bold">Emergency</span>}</td>
                   <td className="px-6 py-4 font-bold text-gray-900">Rs. {calculateOrderTotals(order).finalAmount.toFixed(2)}</td>
                   <td className="px-6 py-4">
                     <div className="flex items-center gap-3">

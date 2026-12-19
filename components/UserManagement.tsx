@@ -1065,7 +1065,7 @@ const UserManagement: React.FC = () => {
             <div>
               <h3 className="text-lg font-bold text-slate-900">Branch Managers — Per Day &amp; Per Piece Incentive Rates</h3>
               <p className="text-xs text-slate-500">
-                Configure (01) Per Day Amount for worked days and (03) Per Piece Incentive Amount on branch Cut-Base staff work.
+                Configure (01) Per Day, (03) Branch Staff Piece, and (04) Branch Order Incentive rates.
               </p>
             </div>
             {branchEmployees.length > 0 && (
@@ -1103,6 +1103,7 @@ const UserManagement: React.FC = () => {
                       <th className="px-4 py-3">Incentive Source Branch</th>
                       <th className="px-4 py-3 text-right">Per Day Amount</th>
                       <th className="px-4 py-3 text-right">Per Piece Incentive</th>
+                      <th className="px-4 py-3 text-right">Per Order Incentive</th>
                       <th className="px-4 py-3 text-right">Action</th>
                     </tr>
                   </thead>
@@ -1121,6 +1122,16 @@ const UserManagement: React.FC = () => {
                           <td className="px-4 py-3 text-slate-600">{emp.salarySourceBranchId ? branchNameById.get(emp.salarySourceBranchId) || '—' : '—'}</td>
                           <td className="px-4 py-3 text-right font-bold text-indigo-700">Rs. {activeDailyRate.toLocaleString()}/day</td>
                           <td className="px-4 py-3 text-right font-bold text-emerald-700">Rs. {activePieceRate.toLocaleString()}/pc</td>
+                          <td className="px-4 py-3 text-right">
+                            <button type="button" className="font-bold text-rose-700 hover:underline" title="Set Part 04 per-order incentive" onClick={async () => {
+                              const raw = window.prompt(`Set Part 04 amount per branch order for ${emp.name} (Rs.):`, String(emp.managerOrderRate || 0));
+                              if (raw === null) return;
+                              const rate = Number(raw);
+                              if (!Number.isFinite(rate) || rate < 0) { window.alert('Enter a valid non-negative amount.'); return; }
+                              try { await saveEmployeeRecord({ ...emp, managerOrderRate: rate }); }
+                              catch (error) { window.alert(error instanceof Error ? error.message : 'Unable to save order incentive rate.'); }
+                            }}>Rs. {(emp.managerOrderRate || 0).toLocaleString()}/order · Edit</button>
+                          </td>
                           <td className="px-4 py-3 text-right">
                             <button
                               type="button"

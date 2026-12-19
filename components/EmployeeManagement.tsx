@@ -104,6 +104,7 @@ const EmployeeManagement: React.FC = () => {
     if (!context) return <div>Loading...</div>;
     const {
         employees,
+        orders,
         setEmployees,
         saveEmployeeRecord,
         saveEmployeeWorkLog,
@@ -588,7 +589,7 @@ const EmployeeManagement: React.FC = () => {
 
     const handleConfirmWeeklySettlement = async () => {
         if (!selectedEmployee || selectedEmployee.type !== 'BranchEmployee' || isSettlingWeek) return;
-        const breakdown = computeBranchManagerSalaryBreakdown(selectedEmployee, employees, today);
+        const breakdown = computeBranchManagerSalaryBreakdown(selectedEmployee, employees, today, orders);
         const payoutAmount = Math.max(0, parseFloat(settleForm.amount) || 0);
         const settlementDate = settleForm.date || today;
         const settledAt = new Date().toISOString();
@@ -627,6 +628,9 @@ const EmployeeManagement: React.FC = () => {
                 incentivePieces: breakdown.incentivePiecesCount,
                 perPieceRate: breakdown.perPieceRate,
                 incentiveTotal: breakdown.incentiveTotal,
+                orderCount: breakdown.orderCount,
+                perOrderRate: breakdown.perOrderRate,
+                orderIncentiveTotal: breakdown.orderIncentiveTotal,
                 incentiveBreakdown: breakdown.incentiveEmployees,
                 grossTotal: breakdown.grossTotal,
                 advancesPaid: breakdown.advancesPaid,
@@ -705,7 +709,7 @@ const EmployeeManagement: React.FC = () => {
 
             const isManagerPdf = selectedEmployee.type === 'BranchEmployee';
             const managerPdfBreakdown = isManagerPdf
-                ? computeBranchManagerSalaryBreakdown(selectedEmployee, employees, today)
+                ? computeBranchManagerSalaryBreakdown(selectedEmployee, employees, today, orders)
                 : null;
 
             // Total Dress Count for Cut Base / Manager 3-part breakdown
@@ -720,6 +724,8 @@ const EmployeeManagement: React.FC = () => {
                 pdf.text(`02. Own CutBase (${managerPdfBreakdown.cutbasePiecesCount} pcs): Rs. ${managerPdfBreakdown.cutbaseTotal.toFixed(2)}`, margin, y);
                 y += 5;
                 pdf.text(`03. Staff Incentive (${managerPdfBreakdown.incentivePiecesCount} pcs x Rs. ${managerPdfBreakdown.perPieceRate}): Rs. ${managerPdfBreakdown.incentiveTotal.toFixed(2)}`, margin, y);
+                y += 5;
+                pdf.text(`04. Branch Orders (${managerPdfBreakdown.orderCount} x Rs. ${managerPdfBreakdown.perOrderRate}): Rs. ${managerPdfBreakdown.orderIncentiveTotal.toFixed(2)}`, margin, y);
                 y += 5;
                 managerPdfBreakdown.incentiveEmployees.forEach((empRow) => {
                     pdf.setFontSize(9);
@@ -868,7 +874,7 @@ const EmployeeManagement: React.FC = () => {
 
         const isBranchManager = selectedEmployee.type === 'BranchEmployee';
         const managerBreakdown = isBranchManager
-            ? computeBranchManagerSalaryBreakdown(selectedEmployee, employees, workEntry.date || today)
+            ? computeBranchManagerSalaryBreakdown(selectedEmployee, employees, workEntry.date || today, orders)
             : null;
         const managerDailyRate = managerBreakdown?.perDayRate ?? 0;
         const managerPieceRate = managerBreakdown?.perPieceRate ?? 0;
@@ -1472,6 +1478,11 @@ const EmployeeManagement: React.FC = () => {
                                     </div>
                                 </div>
                             </div>
+                            <div className="mt-4 rounded-xl border border-rose-200 bg-rose-50/50 p-4">
+                                <div className="flex items-center justify-between"><span className="text-xs font-black uppercase tracking-wider text-rose-700">04. Branch Order Incentive</span><span className="text-xs font-bold text-rose-700">{managerBreakdown.orderCount} &times; Rs. {managerBreakdown.perOrderRate.toLocaleString()}</span></div>
+                                <div className="mt-3 text-3xl font-black text-slate-900">Rs. {managerBreakdown.orderIncentiveTotal.toLocaleString()}</div>
+                                <p className="mt-2 border-t border-rose-100 pt-2 text-xs text-rose-700">Branch orders in this active salary cycle</p>
+                            </div>
 
                             <div className="mt-5 grid grid-cols-2 gap-4 rounded-xl bg-slate-900 px-5 py-4 text-white sm:grid-cols-5">
                                 <div>
@@ -1513,6 +1524,7 @@ const EmployeeManagement: React.FC = () => {
                                                 <th className="px-5 py-3 text-right">01. Days</th>
                                                 <th className="px-5 py-3 text-right">02. Own CutBase</th>
                                                 <th className="px-5 py-3 text-right">03. Incentive</th>
+                                                <th className="px-5 py-3 text-right">04. Orders</th>
                                                 <th className="px-5 py-3 text-right">Gross Total</th>
                                                 <th className="px-5 py-3 text-right">Paid at Settle</th>
                                                 <th className="px-5 py-3">Note</th>
@@ -1525,6 +1537,7 @@ const EmployeeManagement: React.FC = () => {
                                                     <td className="px-5 py-3 text-right">Rs. {s.maintenanceTotal.toLocaleString()} ({s.workedDays}d)</td>
                                                     <td className="px-5 py-3 text-right">Rs. {s.cutbaseTotal.toLocaleString()} ({s.cutbasePieces} pcs)</td>
                                                     <td className="px-5 py-3 text-right text-emerald-700 font-semibold">Rs. {s.incentiveTotal.toLocaleString()} ({s.incentivePieces} pcs)</td>
+                                                    <td className="px-5 py-3 text-right text-rose-700 font-semibold">Rs. {(s.orderIncentiveTotal || 0).toLocaleString()} ({s.orderCount || 0} orders)</td>
                                                     <td className="px-5 py-3 text-right font-bold text-slate-900">Rs. {s.grossTotal.toLocaleString()}</td>
                                                     <td className="px-5 py-3 text-right font-black text-indigo-700">Rs. {s.settlementPaid.toLocaleString()}</td>
                                                     <td className="px-5 py-3 text-xs text-slate-500">{s.note || '-'}</td>
@@ -1710,6 +1723,7 @@ const EmployeeManagement: React.FC = () => {
                                     <span>03. Staff Incentive ({managerBreakdown.incentivePiecesCount}x{managerBreakdown.perPieceRate})</span>
                                     <span className="bold statement-amount">{managerBreakdown.incentiveTotal.toFixed(2)}</span>
                                 </div>
+                                <div className="flex justify-between statement-split"><span>04. Branch Orders ({managerBreakdown.orderCount}x{managerBreakdown.perOrderRate})</span><span className="bold statement-amount">{managerBreakdown.orderIncentiveTotal.toFixed(2)}</span></div>
                                 {managerBreakdown.incentiveEmployees.map((empRow) => (
                                     <div key={empRow.employeeId} className="flex justify-between text-[10px] pl-2 statement-split">
                                         <span>- {empRow.employeeName} ({empRow.pieces} pcs)</span>
@@ -1887,7 +1901,7 @@ const EmployeeManagement: React.FC = () => {
     // --- List View calculations with filter ---
     const getEmployeeSummaryMetrics = (emp: Employee) => {
         if (emp.type === 'BranchEmployee') {
-            const breakdown = computeBranchManagerSalaryBreakdown(emp, employees, today);
+            const breakdown = computeBranchManagerSalaryBreakdown(emp, employees, today, orders);
             return {
                 earned: breakdown.grossTotal,
                 paid: breakdown.advancesPaid,
@@ -2429,6 +2443,7 @@ const EmployeeManagement: React.FC = () => {
                                 <span className="text-slate-600">03. Branch Staff Incentive ({managerBreakdown.incentivePiecesCount} pcs &times; Rs. {managerBreakdown.perPieceRate})</span>
                                 <span className="font-bold text-slate-900">Rs. {managerBreakdown.incentiveTotal.toLocaleString()}</span>
                             </div>
+                            <div className="flex justify-between"><span className="text-slate-600">04. Branch Orders ({managerBreakdown.orderCount} &times; Rs. {managerBreakdown.perOrderRate})</span><span className="font-bold text-slate-900">Rs. {managerBreakdown.orderIncentiveTotal.toLocaleString()}</span></div>
                             <div className="border-t border-slate-200 pt-2 flex justify-between font-bold text-slate-900">
                                 <span>Gross Weekly Total</span>
                                 <span>Rs. {managerBreakdown.grossTotal.toLocaleString()}</span>

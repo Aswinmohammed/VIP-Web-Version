@@ -46,6 +46,8 @@ _PLACEHOLDER_PATTERN = re.compile(r"\{([A-Za-z0-9_]+)\}")
 _DIGITS_PATTERN = re.compile(r"\D+")
 _ENV_FILE_PATHS = (".env",)
 SMS_FOOTER_LINE = "Thank you - VIP Tailors & Fashion Pvt Ltd."
+WHATSAPP_GROUP_LINK = "https://chat.whatsapp.com/GhF3zteO3uZ6FoH562idda"
+WHATSAPP_GROUP_LINE = f"Join our WhatsApp group: {WHATSAPP_GROUP_LINK}"
 BRANCH_CONTACT_FALLBACK = "Contact branch directly"
 OWNER_CONTACT_PHONE = "077 777 0811"
 OWNER_CONTACT_INDENT = "                             "
@@ -349,6 +351,14 @@ def estimate_sms_segments(message: str) -> int:
     is_ascii = all(ord(char) < 128 for char in message)
     segment_limit = 160 if is_ascii else 70
     return max(1, (len(message) + segment_limit - 1) // segment_limit)
+
+
+def add_whatsapp_group_link(message: str) -> str:
+    """Append the shop's WhatsApp group invitation to an outbound SMS once."""
+    normalized = normalize_sms_message(message)
+    if WHATSAPP_GROUP_LINK in normalized:
+        return normalized
+    return normalize_sms_message(f"{normalized}\n{WHATSAPP_GROUP_LINE}")
 
 
 def calculate_sms_cost(segment_count: int, cost_per_segment: Decimal) -> Decimal:
@@ -818,6 +828,7 @@ def queue_sms_message(
     if marketing and status == SmsLogStatus.QUEUED:
         effective_schedule = next_allowed_marketing_time(settings, scheduled_at or utc_now())
 
+    message_body = add_whatsapp_group_link(message_body)
     segment_count = estimate_sms_segments(message_body)
     estimated_cost = calculate_sms_cost(segment_count, settings.cost_per_segment)
     log = SmsLog(
@@ -1111,7 +1122,7 @@ def preview_campaign(
     rendered_samples: list[SmsCampaignPreviewRecipient] = []
     total_segments = 0
     for metrics in audience:
-        rendered_message = render_sms_template(template_content, _build_marketing_variables(metrics))
+        rendered_message = add_whatsapp_group_link(render_sms_template(template_content, _build_marketing_variables(metrics)))
         total_segments += estimate_sms_segments(rendered_message)
         if len(rendered_samples) < 3:
             rendered_samples.append(
@@ -1172,7 +1183,7 @@ def launch_campaign(db: Session, actor: "AuthenticatedActor", campaign: SmsCampa
     effective_schedule = scheduled_at or campaign.scheduled_at
     total_cost = Decimal("0.00")
     for metrics in audience:
-        message_body = render_sms_template(campaign.message_template, _build_marketing_variables(metrics))
+        message_body = add_whatsapp_group_link(render_sms_template(campaign.message_template, _build_marketing_variables(metrics)))
         log = queue_sms_message(
             db,
             tenant_id=campaign.tenant_id,
@@ -1222,7 +1233,8 @@ def record_manual_test_sms(db: Session, actor: "AuthenticatedActor", payload: "S
     if not is_valid_phone or not normalized_phone:
         raise ValueError("Phone number is invalid.")
 
-    segment_count = estimate_sms_segments(payload.message)
+    message_body = add_whatsapp_group_link(payload.message)
+    segment_count = estimate_sms_segments(message_body)
     estimated_cost = calculate_sms_cost(segment_count, settings.cost_per_segment)
     branch_id = actor.branch_id or payload.branch_id or _get_default_sms_branch_id(db, actor.tenant_id)
     if branch_id is None:
@@ -1241,7 +1253,7 @@ def record_manual_test_sms(db: Session, actor: "AuthenticatedActor", payload: "S
         dedupe_key=f"manual_test:{actor.id}:{int(utc_now().timestamp())}",
         phone_raw=payload.phone,
         phone_normalized=normalized_phone,
-        message_body=payload.message,
+        message_body=message_body,
         status=SmsLogStatus.SENDING,
         provider_name=settings.provider_name,
         segment_count=segment_count,
@@ -1254,7 +1266,7 @@ def record_manual_test_sms(db: Session, actor: "AuthenticatedActor", payload: "S
     db.flush()
 
     try:
-        provider_message_id, _raw_response = send_via_gateway(settings, normalized_phone, payload.message)
+        provider_message_id, _raw_response = send_via_gateway(settings, normalized_phone, message_body)
         log.status = SmsLogStatus.SENT
         log.provider_message_id = provider_message_id
         log.sent_at = utc_now()

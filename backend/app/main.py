@@ -196,6 +196,7 @@ def ensure_employee_salary_columns() -> None:
         "ALTER TABLE employees ADD COLUMN IF NOT EXISTS piece_rates JSON",
         "ALTER TABLE employees ADD COLUMN IF NOT EXISTS branch_piece_rate_history JSON",
         "ALTER TABLE employees ADD COLUMN IF NOT EXISTS manager_daily_rate_history JSON",
+        "ALTER TABLE employees ADD COLUMN IF NOT EXISTS manager_order_rate NUMERIC(12,2) NOT NULL DEFAULT 0",
         "ALTER TABLE employees ADD COLUMN IF NOT EXISTS manager_settlements JSON",
     ]
 

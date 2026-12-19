@@ -2,10 +2,11 @@
 import React, { useState, useContext, useEffect, useMemo, useRef } from 'react';
 import { AppContext } from '../context/AppContext';
 import { Order, OrderItem, Measurement, Page, DressType, Payment, Customer, OrderDelivery } from '../types';
-import { PlusCircle, Trash2, Save, XCircle, Ruler, Calculator, FileText, Search, ChevronRight, ChevronDown, UserPlus, History, Clock, Scan, Scissors, Phone, Check } from 'lucide-react';
+import { PlusCircle, Trash2, Save, XCircle, Ruler, Calculator, FileText, Search, ChevronRight, ChevronDown, UserPlus, History, Clock, Scan, Scissors, Phone, Check, Copy, ClipboardPaste } from 'lucide-react';
 import CustomerForm from './CustomerForm';
 import { calculateOrderTotals } from '../utils/orderUtils';
 import { buildDressHierarchy, getDefaultMeasurementsForDress } from '../utils/dressUtils';
+import { cloneDressMeasurements, ORDER_NOTE_SUGGESTIONS } from '../utils/orderFeatureUtils';
 import { fetchCloudOrder, fetchOrderDeliveries } from '../utils/cloudApi';
 import OrderDeliveryModal from './OrderDeliveryModal';
 
@@ -138,6 +139,8 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
     suggestions: [],
     selectedIndex: 0
   });
+  const [copiedDressMeasurements, setCopiedDressMeasurements] = useState<Measurement[] | null>(null);
+  const [activeNoteSuggestionsIndex, setActiveNoteSuggestionsIndex] = useState<number | null>(null);
   const [isCustomerModalOpen, setIsCustomerModalOpen] = useState(false);
   const measurementSuggestionsRef = useRef<HTMLDivElement>(null);
   const hydratedOrderIdRef = useRef<string | null>(null);
@@ -602,6 +605,56 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
     newItems[itemIndex].measurements = newItems[itemIndex].measurements.filter((_, i) => i !== measIndex);
     markDirty();
     setOrder(prev => ({ ...prev, items: newItems }));
+  };
+
+  const copyDressMeasurements = async (itemIndex: number) => {
+    const measurements = order.items[itemIndex].measurements.map(({ name, value }) => ({ name, value }));
+    setCopiedDressMeasurements(measurements.map((measurement) => ({ ...measurement, id: createClientId('MEAS') })));
+    const payload = JSON.stringify({ type: 'vip-tailors-dress-measurements', measurements });
+    try {
+      sessionStorage.setItem('vip-tailors-dress-measurements', payload);
+      await navigator.clipboard?.writeText(payload);
+    } catch {
+      // The in-app copy remains available if browser clipboard access is blocked.
+    }
+  };
+
+  const pasteDressMeasurements = async (itemIndex: number) => {
+    let copied = copiedDressMeasurements;
+    if (!copied?.length) {
+      try {
+        const payload = sessionStorage.getItem('vip-tailors-dress-measurements') || await navigator.clipboard?.readText();
+        if (payload) {
+          const parsed = JSON.parse(payload);
+          if (parsed?.type === 'vip-tailors-dress-measurements' && Array.isArray(parsed.measurements)) {
+            copied = parsed.measurements.map((measurement: { name?: string; value?: string }) => ({
+              id: createClientId('MEAS'), name: String(measurement.name || ''), value: String(measurement.value || ''),
+            }));
+          }
+        }
+      } catch {
+        copied = null;
+      }
+    }
+    if (!copied?.length) {
+      window.alert('Copy measurements from a dress first.');
+      return;
+    }
+    const newItems = [...order.items];
+    newItems[itemIndex] = { ...newItems[itemIndex], measurements: cloneDressMeasurements(copied, () => createClientId('MEAS')) };
+    markDirty();
+    setOrder((prev) => ({ ...prev, items: newItems }));
+  };
+
+  const selectOrderNoteSuggestion = (itemIndex: number, suggestion: string) => {
+    const newItems = [...order.items];
+    const existingNote = newItems[itemIndex].note || '';
+    const lineBreak = existingNote.lastIndexOf('\n');
+    const previousLines = lineBreak >= 0 ? existingNote.slice(0, lineBreak) : '';
+    newItems[itemIndex] = { ...newItems[itemIndex], note: previousLines ? `${previousLines}\n${suggestion}` : suggestion };
+    markDirty();
+    setOrder((prev) => ({ ...prev, items: newItems }));
+    setActiveNoteSuggestionsIndex(null);
   };
 
   const generateMeasurementSuggestions = (baseValue: string): MeasurementSuggestion[] => {
@@ -1242,9 +1295,15 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
                 </div>
                 <div className="p-4 bg-white grid grid-cols-1 lg:grid-cols-2 gap-6">
                   <div>
-                    <div className="flex items-center mb-2">
+                    <div className="mb-2 flex flex-wrap items-center gap-2">
                       <Ruler className="w-4 h-4 text-gray-400 mr-2" />
                       <h4 className="text-sm font-medium text-gray-600">Measurements</h4>
+                      <button type="button" onClick={() => void copyDressMeasurements(itemIndex)} className="ml-auto inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-600 hover:bg-slate-50" title="Copy this dress's measurements">
+                        <Copy size={13} /> Copy
+                      </button>
+                      <button type="button" onClick={() => void pasteDressMeasurements(itemIndex)} className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs font-bold text-indigo-700 hover:bg-indigo-100" title="Paste copied measurements into this dress">
+                        <ClipboardPaste size={13} /> Paste
+                      </button>
                     </div>
                     <div className="flex flex-wrap items-center gap-3">
                       {item.measurements.map((meas, measIndex) => (
@@ -1344,7 +1403,32 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
                   </div>
                   <div>
                     <div className="flex items-center mb-2"><FileText className="w-4 h-4 text-gray-400 mr-2" /><h4 className="text-sm font-medium text-gray-600">Notes</h4></div>
-                    <textarea name="note" value={item.note || ''} onChange={e => handleItemChange(itemIndex, e)} placeholder="Special instructions..." className="w-full h-20 border border-gray-300 rounded-md p-2 text-sm focus:ring-primary-500 focus:border-primary-500 resize-none" />
+                    <div className="relative">
+                      <textarea
+                        name="note"
+                        value={item.note || ''}
+                        onChange={(e) => { handleItemChange(itemIndex, e); setActiveNoteSuggestionsIndex(itemIndex); }}
+                        onFocus={() => setActiveNoteSuggestionsIndex(itemIndex)}
+                        onBlur={() => setActiveNoteSuggestionsIndex((current) => current === itemIndex ? null : current)}
+                        placeholder="Special instructions..."
+                        className="w-full h-20 border border-gray-300 rounded-md p-2 text-sm focus:ring-primary-500 focus:border-primary-500 resize-none"
+                      />
+                      {activeNoteSuggestionsIndex === itemIndex && (() => {
+                        const note = item.note || '';
+                        const query = note.slice(note.lastIndexOf('\n') + 1).trim().toLowerCase();
+                        const matches = ORDER_NOTE_SUGGESTIONS.filter((phrase) => !query || phrase.toLowerCase().includes(query));
+                        return matches.length > 0 ? (
+                          <div className="absolute left-0 right-0 top-full z-30 mt-1 max-h-40 overflow-y-auto rounded-lg border border-indigo-200 bg-white p-1 shadow-xl">
+                            <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wide text-slate-400">Quick note suggestions</div>
+                            {matches.map((phrase) => (
+                              <button key={phrase} type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => selectOrderNoteSuggestion(itemIndex, phrase)} className="block w-full rounded-md px-2.5 py-1.5 text-left text-xs font-semibold text-slate-700 hover:bg-indigo-50 hover:text-indigo-700">
+                                {phrase}
+                              </button>
+                            ))}
+                          </div>
+                        ) : null;
+                      })()}
+                    </div>
                   </div>
                 </div>
               </div>

@@ -589,6 +589,9 @@ class ManagerSettlementInput(BaseModel):
     incentive_pieces: int = Field(default=0, ge=0)
     per_piece_rate: Decimal = Field(default=Decimal("0.00"), ge=0)
     incentive_total: Decimal = Field(default=Decimal("0.00"), ge=0)
+    order_count: int = Field(default=0, ge=0)
+    per_order_rate: Decimal = Field(default=Decimal("0.00"), ge=0)
+    order_incentive_total: Decimal = Field(default=Decimal("0.00"), ge=0)
     incentive_breakdown: list[ManagerSettlementIncentiveBreakdown] = Field(default_factory=list)
     gross_total: Decimal = Field(default=Decimal("0.00"), ge=0)
     advances_paid: Decimal = Field(default=Decimal("0.00"), ge=0)
@@ -615,6 +618,9 @@ class ManagerSettlementRead(ORMModel):
     incentive_pieces: int = 0
     per_piece_rate: Decimal = Decimal("0.00")
     incentive_total: Decimal = Decimal("0.00")
+    order_count: int = 0
+    per_order_rate: Decimal = Decimal("0.00")
+    order_incentive_total: Decimal = Decimal("0.00")
     incentive_breakdown: list[ManagerSettlementIncentiveBreakdown] = Field(default_factory=list)
     gross_total: Decimal = Decimal("0.00")
     advances_paid: Decimal = Decimal("0.00")
@@ -632,6 +638,7 @@ class EmployeeCreate(BaseModel):
     piece_rates: dict[str, Decimal] | None = None
     branch_piece_rate_history: list[BranchPieceRateInput] = Field(default_factory=list)
     manager_daily_rate_history: list[BranchPieceRateInput] = Field(default_factory=list)
+    manager_order_rate: Decimal = Field(default=Decimal("0.00"), ge=0)
     manager_settlements: list[ManagerSettlementInput] = Field(default_factory=list)
     joined_date: date | None = None
     work_logs: list[EmployeeWorkLogInput] = Field(default_factory=list)
@@ -684,6 +691,7 @@ class EmployeeRead(ORMModel):
     piece_rates: dict[str, Decimal] | None = None
     branch_piece_rate_history: list[BranchPieceRateRead] = Field(default_factory=list)
     manager_daily_rate_history: list[BranchPieceRateRead] = Field(default_factory=list)
+    manager_order_rate: Decimal = Decimal("0.00")
     manager_settlements: list[ManagerSettlementRead] = Field(default_factory=list)
     joined_date: date | None
     created_at: datetime | None = None

@@ -361,6 +361,7 @@ type ApiEmployee = {
     note?: string | null;
     created_at?: string | null;
   }> | null;
+  manager_order_rate?: number | string;
   manager_settlements?: Array<{
     id?: string | null;
     period_start: string;
@@ -374,6 +375,9 @@ type ApiEmployee = {
     incentive_pieces: number;
     per_piece_rate: number | string;
     incentive_total: number | string;
+    order_count?: number;
+    per_order_rate?: number | string;
+    order_incentive_total?: number | string;
     incentive_breakdown?: Array<{
       employee_id: string;
       employee_name: string;
@@ -1035,6 +1039,7 @@ function toEmployee(employee: ApiEmployee): Employee {
       note: entry.note ?? undefined,
       createdAt: entry.created_at ?? undefined,
     })),
+    managerOrderRate: Number(employee.manager_order_rate || 0),
     managerSettlements: (employee.manager_settlements ?? []).map((entry): ManagerSettlement => ({
       id: entry.id || `SETTLE-${entry.period_end}`,
       periodStart: entry.period_start,
@@ -1048,6 +1053,9 @@ function toEmployee(employee: ApiEmployee): Employee {
       incentivePieces: Number(entry.incentive_pieces || 0),
       perPieceRate: Number(entry.per_piece_rate || 0),
       incentiveTotal: Number(entry.incentive_total || 0),
+      orderCount: Number(entry.order_count || 0),
+      perOrderRate: Number(entry.per_order_rate || 0),
+      orderIncentiveTotal: Number(entry.order_incentive_total || 0),
       incentiveBreakdown: (entry.incentive_breakdown || []).map((row) => ({
         employeeId: row.employee_id,
         employeeName: row.employee_name,
@@ -1417,6 +1425,7 @@ function fromEmployee(employee: Employee) {
       note: entry.note || null,
       created_at: toIsoDateTime(entry.createdAt || entry.effectiveFrom),
     })),
+    manager_order_rate: Number(employee.managerOrderRate || 0),
     manager_settlements: (employee.managerSettlements || []).map((entry) => ({
       id: entry.id || null,
       period_start: entry.periodStart,
@@ -1430,6 +1439,9 @@ function fromEmployee(employee: Employee) {
       incentive_pieces: Number(entry.incentivePieces || 0),
       per_piece_rate: Number(entry.perPieceRate || 0),
       incentive_total: Number(entry.incentiveTotal || 0),
+      order_count: Number(entry.orderCount || 0),
+      per_order_rate: Number(entry.perOrderRate || 0),
+      order_incentive_total: Number(entry.orderIncentiveTotal || 0),
       incentive_breakdown: (entry.incentiveBreakdown || []).map((row) => ({
         employee_id: row.employeeId,
         employee_name: row.employeeName,
