@@ -27,6 +27,7 @@ services:
       start_period: 120s
     networks:
       - default
+      - coolify
 
   frontend:
     build:
