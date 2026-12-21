@@ -2,12 +2,12 @@
 import React, { useState, useContext, useEffect, useMemo, useRef } from 'react';
 import { AppContext } from '../context/AppContext';
 import { Order, OrderItem, Measurement, Page, DressType, Payment, Customer, OrderDelivery } from '../types';
-import { PlusCircle, Trash2, Save, XCircle, Ruler, Calculator, FileText, Search, ChevronRight, ChevronDown, UserPlus, History, Clock, Scan, Scissors, Phone, Check, Copy, ClipboardPaste } from 'lucide-react';
+import { PlusCircle, Trash2, Save, XCircle, Ruler, Calculator, FileText, Search, ChevronRight, ChevronDown, UserPlus, History, Clock, Scan, Scissors, Phone, Check, Copy, ClipboardPaste, Loader2 } from 'lucide-react';
 import CustomerForm from './CustomerForm';
 import { calculateOrderTotals } from '../utils/orderUtils';
 import { buildDressHierarchy, getDefaultMeasurementsForDress } from '../utils/dressUtils';
 import { cloneDressMeasurements, ORDER_NOTE_SUGGESTIONS } from '../utils/orderFeatureUtils';
-import { fetchCloudOrder, fetchOrderDeliveries } from '../utils/cloudApi';
+import { fetchCloudCustomer, fetchCloudCustomerPage, fetchCloudOrder, fetchCloudOrders, fetchOrderDeliveries } from '../utils/cloudApi';
 import OrderDeliveryModal from './OrderDeliveryModal';
 
 interface OrderFormProps {
@@ -62,7 +62,7 @@ function parseFlexibleNumber(value: string): number {
 
 const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
   const context = useContext(AppContext);
-  const { customers, orders, setOrders, inventory, activeBranchId, currentUser, accessToken, currentBranch, settings, setSettings, saveCustomer, saveOrder, canUseOrderAction, isAllBranchesScope, getBranchName, dressPrices } = context!;
+  const { customers, orders, setOrders, inventory, activeBranchId, currentUser, accessToken, currentBranch, saveCustomer, saveOrder, canUseOrderAction, isAllBranchesScope, getBranchName, dressPrices, suggestionCatalog } = context!;
   const dressHierarchy = useMemo(() => buildDressHierarchy(dressPrices), [dressPrices]);
   const canManageProductionStatuses = isAllBranchesScope || currentBranch?.isProductionHub || canUseOrderAction('track_completion');
   const blockedStatusValues: Order['status'][] = ['In Progress', 'Completed', 'Packed'];
@@ -90,12 +90,16 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
   };
 
   const [order, setOrder] = useState<Order>(initialOrderState);
+  const [savingAction, setSavingAction] = useState<'hold' | 'submit' | null>(null);
   const [deliveries, setDeliveries] = useState<OrderDelivery[]>([]);
   const [deliveryHistoryLoading, setDeliveryHistoryLoading] = useState(false);
   const [deliveryPayment, setDeliveryPayment] = useState<Payment | null>(null);
   const [deliveryLoadError, setDeliveryLoadError] = useState('');
   // Removed showEmergencyDropdown and emergencyType/reason
   const [customerSearch, setCustomerSearch] = useState('');
+  const [customerMatches, setCustomerMatches] = useState<Customer[]>([]);
+  const [orderMatches, setOrderMatches] = useState<Order[]>([]);
+  const [customerSearchError, setCustomerSearchError] = useState('');
   const [showCustomerDropdown, setShowCustomerDropdown] = useState(false);
   const [activeDropdownIndex, setActiveDropdownIndex] = useState<number | null>(null);
   const [activeInventoryDropdownIndex, setActiveInventoryDropdownIndex] = useState<number | null>(null);
@@ -145,6 +149,34 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
   const measurementSuggestionsRef = useRef<HTMLDivElement>(null);
   const hydratedOrderIdRef = useRef<string | null>(null);
   const isDirtyRef = useRef(false);
+  const customerSelectionRef = useRef(0);
+  const creationKeyRef = useRef('');
+  if (!creationKeyRef.current) creationKeyRef.current = createClientId('');
+  const searchBranchId = order.branchId || (activeBranchId === 'all' ? undefined : activeBranchId);
+
+  useEffect(() => {
+    if (!showCustomerDropdown || !accessToken) return;
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => {
+      const term = customerSearch.trim();
+      setCustomerSearchError('');
+      setCustomerMatches([]);
+      setOrderMatches([]);
+      const customerRequest = fetchCloudCustomerPage(accessToken, searchBranchId, term, 0, 50, controller.signal);
+      const normalized = term.toLowerCase().replace(/[- ]/g, '');
+      const orderRequest = normalized.startsWith('ord')
+        ? fetchCloudOrders(accessToken, searchBranchId, { search: term, limit: 8, signal: controller.signal })
+        : Promise.resolve([] as Order[]);
+      Promise.all([customerRequest, orderRequest]).then(([foundCustomers, foundOrders]) => {
+        if (controller.signal.aborted) return;
+        setCustomerMatches(foundCustomers);
+        setOrderMatches(foundOrders.filter(item => item.id.toLowerCase().replace(/[- ]/g, '').includes(normalized)));
+      }).catch(() => {
+        if (!controller.signal.aborted) setCustomerSearchError('Customer search failed. Please try again.');
+      });
+    }, 250);
+    return () => { window.clearTimeout(timeout); controller.abort(); };
+  }, [showCustomerDropdown, accessToken, customerSearch, searchBranchId]);
 
   const markDirty = () => {
     isDirtyRef.current = true;
@@ -211,7 +243,7 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
     isDirtyRef.current = false;
 
     const cust = customers.find(c => c.id === existingOrder.customerId);
-    if (cust) setCustomerSearch(cust.name);
+    setCustomerSearch(cust?.name || existingOrder.customerName || '');
   }, [orderId, orders, customers, currentUser, accessToken, setOrders]);
 
   useEffect(() => {
@@ -300,52 +332,29 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
     }));
   };
 
-  const filteredResults = useMemo(() => {
-    const scopedCustomers = currentBranch?.isProductionHub && order.branchId
-      ? customers.filter((customer) => customer.branchId === order.branchId)
-      : customers;
-    const baseCustomers = [...scopedCustomers].reverse();
-    const search = customerSearch.toLowerCase().trim();
-    
-    // Normalize string by removing dashes and extra spaces
-    const normalizedSearch = search.replace(/[- ]/g, '');
-    
-    // Detect if search looks like an Order ID (startsWith 'ord')
-    const isOrderIdSearch = normalizedSearch.startsWith('ord');
-    let matchingOrders: Order[] = [];
-    
-    if (isOrderIdSearch && normalizedSearch.length >= 3) {
-      matchingOrders = orders.filter(o => 
-        o.id.toLowerCase().replace(/[- ]/g, '').includes(normalizedSearch)
-      ).slice(0, 8);
-    }
-
-    const filteredCusts = !customerSearch ? baseCustomers : baseCustomers.filter(c =>
-      c.name.toLowerCase().includes(search) ||
-      c.phone.includes(search)
-    );
-
-    return {
-      customers: filteredCusts,
-      matchingOrders
-    };
-  }, [currentBranch?.isProductionHub, customerSearch, customers, order.branchId, orders]);
-
+  const filteredResults = { customers: customerMatches, matchingOrders: orderMatches };
 
   const loadOrderDetails = async (oldOrder: Order) => {
     let orderWithMeasurements = oldOrder;
     if (oldOrder.measurementsLoaded === false && oldOrder.serverId && accessToken) {
       try {
         orderWithMeasurements = await fetchCloudOrder(accessToken, oldOrder.serverId);
-        setOrders((currentOrders) => currentOrders.map((currentOrder) => (
-          currentOrder.id === oldOrder.id ? orderWithMeasurements : currentOrder
-        )));
       } catch (error) {
         console.error('Failed to load previous order measurements:', error);
+        alert('Unable to load the previous order. Please try again.');
+        return;
       }
     }
 
-    const customer = customers.find(c => c.id === oldOrder.customerId);
+    let customer = customerMatches.find(c => c.id === oldOrder.customerId) || customers.find(c => c.id === oldOrder.customerId);
+    if (!customer && accessToken) {
+      try {
+        customer = await fetchCloudCustomer(accessToken, oldOrder.customerId);
+      } catch (error) {
+        alert(error instanceof Error ? error.message : 'Unable to load the customer.');
+        return;
+      }
+    }
     if (!customer) return;
 
     // Deep clone items with fresh IDs but same measurements, quantities, and prices
@@ -385,15 +394,18 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
     setCustomerSearch(customer.name);
     setShowCustomerDropdown(false);
 
-    const customerOrders = orders
-      .filter(o => o.customerId === newCustomerId)
-      .sort((a, b) => new Date(b.orderDate).getTime() - new Date(a.orderDate).getTime());
-
-    if (customerOrders.length > 0) {
-      const lastOrder = customerOrders[0];
-      if (window.confirm(`This customer has a previous order. Would you like to load its details into this new form for faster processing?`)) {
-        await loadOrderDetails(lastOrder);
+    const selection = ++customerSelectionRef.current;
+    if (!accessToken) return;
+    try {
+      const previous = await fetchCloudOrders(accessToken, customer.branchId || searchBranchId, {
+        customerId: newCustomerId, limit: 1,
+      });
+      if (selection !== customerSelectionRef.current || !previous.length) return;
+      if (window.confirm('This customer has a previous order. Would you like to load its details into this new form for faster processing?')) {
+        await loadOrderDetails(previous[0]);
       }
+    } catch (error) {
+      alert(error instanceof Error ? error.message : 'Unable to check previous orders.');
     }
   };
 
@@ -648,10 +660,10 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
 
   const selectOrderNoteSuggestion = (itemIndex: number, suggestion: string) => {
     const newItems = [...order.items];
-    const existingNote = newItems[itemIndex].note || '';
+    const existingNote = newItems[itemIndex].cutSheetNote || '';
     const lineBreak = existingNote.lastIndexOf('\n');
     const previousLines = lineBreak >= 0 ? existingNote.slice(0, lineBreak) : '';
-    newItems[itemIndex] = { ...newItems[itemIndex], note: previousLines ? `${previousLines}\n${suggestion}` : suggestion };
+    newItems[itemIndex] = { ...newItems[itemIndex], cutSheetNote: previousLines ? `${previousLines}\n${suggestion}` : suggestion };
     markDirty();
     setOrder((prev) => ({ ...prev, items: newItems }));
     setActiveNoteSuggestionsIndex(null);
@@ -739,6 +751,7 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
   };
 
   const handleHoldSubmit = async () => {
+    if (savingAction) return;
     if (!order.customerId) {
       alert("Please select a customer before putting the order on hold.");
       return;
@@ -760,30 +773,10 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
     };
 
     if (!orderId) {
-      const branchCodePrefix = toOrderPrefix(currentBranch?.code, currentBranch?.isProductionHub);
-      const usedNumbers = new Set(
-        orders
-          .map(o => o.id)
-          .filter(id => id.startsWith(branchCodePrefix))
-          .map(id => {
-            const numPart = id.replace(branchCodePrefix, '');
-            return parseInt(numPart, 10);
-          })
-          .filter(num => !isNaN(num))
-      );
-      let nextNum = 1;
-      while (usedNumbers.has(nextNum)) {
-        nextNum++;
-      }
-      const formattedId = `${branchCodePrefix}${String(nextNum).padStart(4, '0')}`;
-      if (orders.some(o => o.id === formattedId)) {
-        alert('Error: Duplicate Order ID detected. Please try again.');
-        return;
-      }
-      finalOrder = { ...finalOrder, id: formattedId };
-      setSettings(prev => ({ ...prev, lastOrderNumber: Math.max(prev.lastOrderNumber || 0, nextNum) }));
+      finalOrder = { ...finalOrder, id: '', numberPrefix: toOrderPrefix(currentBranch?.code, currentBranch?.isProductionHub), creationKey: creationKeyRef.current };
     }
 
+    setSavingAction('hold');
     try {
       await saveOrder(finalOrder);
       alert('Order successfully put on Hold!');
@@ -791,6 +784,7 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
       if (orderId) {
         navigate('Orders');
       } else {
+        creationKeyRef.current = createClientId('');
         setOrder(initialOrderState);
         setDiscountMode('amount');
         setDiscountInput('0');
@@ -808,12 +802,15 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
       } else {
         alert(message);
       }
+    } finally {
+      setSavingAction(null);
     }
   };
 
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingAction) return;
     if (!order.customerId) {
       alert("Please select a customer.");
       return;
@@ -841,37 +838,18 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
     };
 
     if (!orderId) {
-      const branchCodePrefix = toOrderPrefix(currentBranch?.code, currentBranch?.isProductionHub);
-      const usedNumbers = new Set(
-        orders
-          .map(o => o.id)
-          .filter(id => id.startsWith(branchCodePrefix))
-          .map(id => {
-            const numPart = id.replace(branchCodePrefix, '');
-            return parseInt(numPart, 10);
-          })
-          .filter(num => !isNaN(num))
-      );
-      let nextNum = 1;
-      while (usedNumbers.has(nextNum)) {
-        nextNum++;
-      }
-      const formattedId = `${branchCodePrefix}${String(nextNum).padStart(4, '0')}`;
-      if (orders.some(o => o.id === formattedId)) {
-        alert('Error: Duplicate Order ID detected. Please try again.');
-        return;
-      }
-      finalOrder = { ...finalOrder, id: formattedId };
-
-      setSettings(prev => ({ ...prev, lastOrderNumber: Math.max(prev.lastOrderNumber || 0, nextNum) }));
+      finalOrder = { ...finalOrder, id: '', numberPrefix: toOrderPrefix(currentBranch?.code, currentBranch?.isProductionHub), creationKey: creationKeyRef.current };
     }
 
+    setSavingAction('submit');
     try {
       const savedOrder = await saveOrder(finalOrder);
       sessionStorage.setItem('vip:autoPrintInvoiceOrderId', savedOrder.id);
       navigate('Invoice', savedOrder.id);
     } catch (error) {
       alert(error instanceof Error ? error.message : 'Unable to save order.');
+    } finally {
+      setSavingAction(null);
     }
   };
 
@@ -991,7 +969,7 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
                 <input
                   type="text"
                   value={customerSearch}
-                  onChange={e => { setCustomerSearch(e.target.value); setShowCustomerDropdown(true); }}
+                  onChange={e => { customerSelectionRef.current += 1; setCustomerSearch(e.target.value); setShowCustomerDropdown(true); }}
                   onFocus={() => setShowCustomerDropdown(true)}
                   placeholder="Type name or phone..."
                   className="block w-full border border-gray-300 rounded-md shadow-sm py-2 px-3 focus:outline-none focus:ring-primary-500 focus:border-primary-500"
@@ -1012,7 +990,7 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
                             </div>
                             <span className="text-xs text-slate-400 mt-0.5 w-10 text-right leading-tight">{o.orderDate}</span>
                           </div>
-                          <p className="text-[13px] text-slate-600 font-bold mt-1">Cust: {customers.find(c => c.id === o.customerId)?.name || 'Unknown'}</p>
+                          <p className="text-[13px] text-slate-600 font-bold mt-1">Cust: {o.customerName || customers.find(c => c.id === o.customerId)?.name || 'Unknown'}</p>
                           <div className="flex flex-wrap gap-1.5 mt-2">
                             {o.items.slice(0, 3).map((item, idx) => (
                               <span key={idx} className="bg-slate-100 text-slate-500 font-medium text-[11px] px-2 py-0.5 rounded-md border border-slate-200">
@@ -1030,6 +1008,7 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
                     </div>
                   )}
 
+                  {customerSearchError && <p className="p-3 text-sm text-red-700">{customerSearchError}</p>}
                   {/* Customer Results */}
                   {filteredResults.customers.length > 0 ? (
                     <div>
@@ -1039,11 +1018,11 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
                         </div>
                       )}
                       {filteredResults.customers.map(c => {
-                        const lastOrder = orders.find(o => o.customerId === c.id);
+
                         return (
                           <div key={c.id} className="px-4 py-2 hover:bg-gray-100 cursor-pointer text-sm border-b border-gray-50 last:border-0" onClick={() => selectCustomer(c)}>
                             <p className="font-bold flex items-center gap-1.5">
-                              {lastOrder && <span className="text-blue-600">{lastOrder.id} - </span>}
+
                               <span className="text-black">{c.name}</span>
                             </p>
                             <p className="text-xs text-green-600 flex items-center gap-1.5 mt-0.5 font-medium">
@@ -1401,22 +1380,35 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
                       </button>
                     </div>
                   </div>
-                  <div>
-                    <div className="flex items-center mb-2"><FileText className="w-4 h-4 text-gray-400 mr-2" /><h4 className="text-sm font-medium text-gray-600">Notes</h4></div>
-                    <div className="relative">
+                  <div className="space-y-4">
+                    <div>
+                      <label className="mb-2 block text-sm font-medium text-gray-600" htmlFor={`internal-note-${itemIndex}`}>Internal notes</label>
                       <textarea
+                        id={`internal-note-${itemIndex}`}
                         name="note"
                         value={item.note || ''}
+                        onChange={(e) => handleItemChange(itemIndex, e)}
+                        placeholder="Staff notes. These will not appear on the cut sheet."
+                        className="h-20 w-full resize-none rounded-md border border-gray-300 p-2 text-sm focus:border-primary-500 focus:ring-primary-500"
+                      />
+                    </div>
+                    <div>
+                    <div className="flex items-center mb-2"><FileText className="w-4 h-4 text-gray-400 mr-2" /><label htmlFor={`cut-sheet-note-${itemIndex}`} className="text-sm font-medium text-gray-600">Cut sheet notes</label></div>
+                    <div className="relative">
+                      <textarea
+                        id={`cut-sheet-note-${itemIndex}`}
+                        name="cutSheetNote"
+                        value={item.cutSheetNote || ''}
                         onChange={(e) => { handleItemChange(itemIndex, e); setActiveNoteSuggestionsIndex(itemIndex); }}
                         onFocus={() => setActiveNoteSuggestionsIndex(itemIndex)}
                         onBlur={() => setActiveNoteSuggestionsIndex((current) => current === itemIndex ? null : current)}
-                        placeholder="Special instructions..."
+                        placeholder="Instructions to print on the cut sheet..."
                         className="w-full h-20 border border-gray-300 rounded-md p-2 text-sm focus:ring-primary-500 focus:border-primary-500 resize-none"
                       />
                       {activeNoteSuggestionsIndex === itemIndex && (() => {
-                        const note = item.note || '';
+                        const note = item.cutSheetNote || '';
                         const query = note.slice(note.lastIndexOf('\n') + 1).trim().toLowerCase();
-                        const matches = ORDER_NOTE_SUGGESTIONS.filter((phrase) => !query || phrase.toLowerCase().includes(query));
+                        const matches = (suggestionCatalog?.quickNotes ?? ORDER_NOTE_SUGGESTIONS).filter((phrase) => !query || phrase.toLowerCase().includes(query));
                         return matches.length > 0 ? (
                           <div className="absolute left-0 right-0 top-full z-30 mt-1 max-h-40 overflow-y-auto rounded-lg border border-indigo-200 bg-white p-1 shadow-xl">
                             <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wide text-slate-400">Quick note suggestions</div>
@@ -1428,6 +1420,7 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
                           </div>
                         ) : null;
                       })()}
+                    </div>
                     </div>
                   </div>
                 </div>
@@ -1689,9 +1682,10 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
           <button
             type="button"
             onClick={handleHoldSubmit}
+            disabled={Boolean(savingAction)}
             className={`flex items-center px-6 py-2.5 rounded-md font-bold transition-all border-2 ${order.status === 'Hold' ? 'bg-amber-500 border-amber-500 text-white' : 'bg-white border-amber-500 text-amber-600 hover:bg-amber-50'}`}
           >
-            Hold
+            {savingAction === 'hold' ? <><Loader2 aria-hidden="true" className="mr-2 h-4 w-4 motion-safe:animate-spin" /> Saving...</> : 'Hold'}
           </button>
           <button
             type="button"
@@ -1721,7 +1715,9 @@ const OrderForm: React.FC<OrderFormProps> = ({ orderId, navigate }) => {
           </button>
           <div className="w-px h-8 bg-gray-200 mx-2"></div>
           <button type="button" onClick={() => navigate('Orders')} className="flex items-center px-6 py-2.5 text-gray-700 bg-white border border-gray-300 rounded-md hover:bg-gray-50 shadow-sm font-medium"><XCircle size={20} className="mr-2" /> Cancel</button>
-          <button type="submit" className="flex items-center px-6 py-2.5 text-white bg-primary-600 rounded-md hover:bg-primary-700 shadow-sm font-medium"><Save size={20} className="mr-2" /> {orderId ? 'Update & Print Order' : 'Save & Print Order'}</button>
+          <button type="submit" disabled={Boolean(savingAction)} className="flex items-center px-6 py-2.5 text-white bg-primary-600 rounded-md hover:bg-primary-700 shadow-sm font-medium disabled:opacity-60">
+            {savingAction === 'submit' ? <><Loader2 aria-hidden="true" size={20} className="mr-2 motion-safe:animate-spin" /> Saving...</> : <><Save size={20} className="mr-2" /> {orderId ? 'Update & Print Order' : 'Save & Print Order'}</>}
+          </button>
         </div>
       </form>
       {isCustomerModalOpen && (

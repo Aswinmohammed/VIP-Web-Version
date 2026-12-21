@@ -21,11 +21,15 @@ import {
     checkOutCloudEmployee,
     fetchCloudEmployeeAttendanceHistory,
     fetchCloudTodayAttendance,
+    setCloudEmployeeHourlyRate,
 } from '../utils/cloudApi';
 const TEMP_ID_PREFIX = 'EMP';
 
 const EmployeeManagement: React.FC = () => {
     const today = new Date().toISOString().split('T')[0];
+    const businessToday = new Intl.DateTimeFormat('sv-SE', {
+        timeZone: 'Asia/Colombo', year: 'numeric', month: '2-digit', day: '2-digit',
+    }).format(new Date());
     const context = useContext(AppContext);
     const [view, setView] = useState<'list' | 'detail'>('list');
     const [listSection, setListSection] = useState<'employees' | 'attendance'>('employees');
@@ -120,6 +124,7 @@ const EmployeeManagement: React.FC = () => {
         currentUser,
         accessToken,
         dressPrices,
+        refreshCloudData,
     } = context;
 
     const dressTypeOptions = useMemo(() => (
@@ -157,6 +162,29 @@ const EmployeeManagement: React.FC = () => {
     const selectedEmployee = useMemo(() =>
         employees.find(e => e.id === selectedEmployeeId),
         [employees, selectedEmployeeId]);
+    const [hourlyRateInput, setHourlyRateInput] = useState('');
+    const [savedHourlyRate, setSavedHourlyRate] = useState(0);
+    const [hourlyHistoryLoading, setHourlyHistoryLoading] = useState(false);
+    const [hourlyRateSaving, setHourlyRateSaving] = useState(false);
+
+    useEffect(() => {
+        setHourlyRateInput(selectedEmployee?.type === 'HourBase' && selectedEmployee.hourlyRate
+            ? String(selectedEmployee.hourlyRate) : '');
+        setSavedHourlyRate(selectedEmployee?.hourlyRate || 0);
+    }, [selectedEmployee?.id, selectedEmployee?.type, selectedEmployee?.hourlyRate]);
+
+    useEffect(() => {
+        if (view !== 'detail' || selectedEmployee?.type !== 'HourBase' || !accessToken) return;
+        const id = selectedEmployee.id;
+        let cancelled = false;
+        setHourlyHistoryLoading(true);
+        setAttendanceError(null);
+        fetchCloudEmployeeAttendanceHistory(accessToken, id)
+            .then(rows => { if (!cancelled) setAttendanceHistory(current => ({ ...current, [id]: rows })); })
+            .catch(error => { if (!cancelled) setAttendanceError(error instanceof Error ? error.message : 'Unable to load attendance'); })
+            .finally(() => { if (!cancelled) setHourlyHistoryLoading(false); });
+        return () => { cancelled = true; };
+    }, [view, selectedEmployee?.id, selectedEmployee?.type, accessToken]);
 
     useEffect(() => {
         if (view !== 'detail' || !selectedEmployee || selectedEmployee.type !== 'BranchEmployee' || !accessToken) {
@@ -189,7 +217,7 @@ const EmployeeManagement: React.FC = () => {
     const getScopedBranchQuery = () => activeBranchId && activeBranchId !== 'all' ? activeBranchId : undefined;
     const formatAttendanceTime = (value?: string | null) => {
         if (!value) return '-';
-        return new Date(value).toLocaleTimeString('en-LK', { hour: '2-digit', minute: '2-digit' });
+        return new Date(value).toLocaleTimeString('en-LK', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Colombo' });
     };
     const formatAttendanceDate = (value: string) => new Date(`${value}T00:00:00`).toLocaleDateString('en-LK', {
         day: '2-digit',
@@ -233,7 +261,51 @@ const EmployeeManagement: React.FC = () => {
         return `${hours}:${minutes}`;
     };
 
+    const recordHourlyAttendance = async (employeeId: string, action: 'check-in' | 'check-out') => {
+        if (!accessToken || attendanceActionId) return;
+        setAttendanceActionId(`${employeeId}-${action}`);
+        setAttendanceError(null);
+        try {
+            const row = action === 'check-in'
+                ? await checkInCloudEmployee(accessToken, employeeId)
+                : await checkOutCloudEmployee(accessToken, employeeId);
+            setAttendanceHistory(current => ({
+                ...current,
+                [employeeId]: [row, ...(current[employeeId] || []).filter(entry => entry.date !== row.date)],
+            }));
+            if (listSection === 'attendance' && view === 'list') void loadAttendanceRows();
+            void refreshCloudData({ silent: true });
+        } catch (error) {
+            setAttendanceError(error instanceof Error ? error.message : 'Unable to record attendance');
+        } finally {
+            setAttendanceActionId(null);
+        }
+    };
+
+    const saveHourlyRate = async () => {
+        const rate = Number(hourlyRateInput);
+        if (!accessToken || !selectedEmployee || !Number.isFinite(rate) || rate <= 0) {
+            setAttendanceError('Enter a valid hourly salary rate greater than zero.');
+            return;
+        }
+        setHourlyRateSaving(true);
+        setAttendanceError(null);
+        try {
+            const savedRate = await setCloudEmployeeHourlyRate(accessToken, selectedEmployee.id, rate);
+            setSavedHourlyRate(savedRate);
+            await refreshCloudData({ silent: true });
+        } catch (error) {
+            setAttendanceError(error instanceof Error ? error.message : 'Unable to save hourly rate');
+        } finally {
+            setHourlyRateSaving(false);
+        }
+    };
+
     const openAttendanceModal = (employeeId: string, employeeName: string, action: 'check-in' | 'check-out') => {
+        if (employees.find(employee => employee.id === employeeId)?.type === 'HourBase') {
+            void recordHourlyAttendance(employeeId, action);
+            return;
+        }
         setAttendanceError(null);
         setAttendanceModalState({
             employeeId,
@@ -1065,64 +1137,60 @@ const EmployeeManagement: React.FC = () => {
                     {/* Work Entry Section */}
                     <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-6">
                         <div className="flex items-center justify-between mb-4">
-                            <h2 className="text-lg font-bold flex items-center"><PlusCircle size={20} className="mr-2 text-indigo-500" /> Add Work Log</h2>
-                            <input 
+                            <h2 className="text-lg font-bold flex items-center"><PlusCircle size={20} className="mr-2 text-indigo-500" /> {selectedEmployee.type === 'HourBase' ? 'Hourly Attendance' : 'Add Work Log'}</h2>
+                            {selectedEmployee.type !== 'HourBase' && <input
                                 type="date" 
                                 value={workEntry.date} 
                                 onChange={e => setWorkEntry({ ...workEntry, date: e.target.value })} 
                                 className="text-xs border rounded px-2 py-1 font-bold text-gray-600"
-                            />
+                            />}
                         </div>
                         <div className="space-y-4">
                             {selectedEmployee.type === 'HourBase' ? (
-                                <>
-                                    <div className="grid grid-cols-2 gap-4">
-                                        <div>
-                                            <label className="block text-sm font-medium text-gray-700 mb-1">Start Hour</label>
-                                            <input
-                                                type="time"
-                                                value={workEntry.startHour}
-                                                onChange={e => setWorkEntry({ ...workEntry, startHour: e.target.value })}
-                                                className="w-full border rounded-lg px-3 py-2"
-                                            />
-                                        </div>
-                                        <div>
-                                            <label className="block text-sm font-medium text-gray-700 mb-1">End Hour</label>
-                                            <input
-                                                type="time"
-                                                value={workEntry.endHour}
-                                                onChange={e => setWorkEntry({ ...workEntry, endHour: e.target.value })}
-                                                className="w-full border rounded-lg px-3 py-2"
-                                            />
-                                        </div>
-                                    </div>
+                                <div className="space-y-4">
                                     <div>
                                         <label className="block text-sm font-medium text-gray-700 mb-1">Salary Per Hour (Rs.)</label>
-                                        <input
-                                            type="number"
-                                            value={workEntry.salaryPerHour}
-                                            onChange={e => setWorkEntry({ ...workEntry, salaryPerHour: parseFloat(e.target.value) || 0 })}
-                                            className="w-full border rounded-lg px-3 py-2 font-bold text-indigo-600"
-                                            placeholder="0.00"
-                                        />
-                                    </div>
-                                    {workEntry.startHour && workEntry.endHour && workEntry.salaryPerHour > 0 && (
-                                        <div className="bg-indigo-50 p-3 rounded-lg border border-indigo-100">
-                                            <div className="flex justify-between text-sm">
-                                                <span className="text-gray-600 font-medium">Estimated Pay:</span>
-                                                <span className="font-bold text-indigo-700">
-                                                    Rs. {(() => {
-                                                        const start = new Date(`1970-01-01T${workEntry.startHour}`);
-                                                        const end = new Date(`1970-01-01T${workEntry.endHour}`);
-                                                        let duration = (end.getTime() - start.getTime()) / (1000 * 60 * 60);
-                                                        if (duration < 0) duration += 24;
-                                                        return (duration * workEntry.salaryPerHour).toFixed(2);
-                                                    })()}
-                                                </span>
-                                            </div>
+                                        <div className="flex gap-2">
+                                            <input type="number" min="0.01" step="0.01" value={hourlyRateInput}
+                                                onChange={e => setHourlyRateInput(e.target.value)}
+                                                className="min-w-0 flex-1 rounded-lg border px-3 py-2 font-bold text-indigo-600" placeholder="Enter hourly rate" />
+                                            <button type="button" disabled={hourlyRateSaving} onClick={() => void saveHourlyRate()}
+                                                className="rounded-lg bg-indigo-600 px-4 py-2 font-bold text-white disabled:opacity-50">
+                                                {hourlyRateSaving ? 'Saving...' : 'Save rate'}
+                                            </button>
                                         </div>
-                                    )}
-                                </>
+                                        <p className="mt-1 text-xs text-slate-500">Rate at check-in is used for the whole shift.</p>
+                                    </div>
+                                    {attendanceError && <p role="alert" className="text-sm font-semibold text-red-700">{attendanceError}</p>}
+                                    {(() => {
+                                        const rows = attendanceHistory[selectedEmployee.id] || [];
+                                        const open = rows.find(row => row.checkInAt && !row.checkOutAt);
+                                        const latest = open || rows[0];
+                                        const completedToday = rows.some(row => row.date === businessToday && row.checkOutAt);
+                                        return <>
+                                            <div className="rounded-lg bg-slate-50 p-3 text-sm text-slate-700">
+                                                {hourlyHistoryLoading ? 'Loading attendance...' : latest
+                                                    ? <><p>Date {formatAttendanceDate(latest.date)}</p>
+                                                        <p>Check-in {formatAttendanceTime(latest.checkInAt)}</p>
+                                                        <p>Check-out {formatAttendanceTime(latest.checkOutAt)}</p></>
+                                                    : 'No attendance recorded yet.'}
+                                            </div>
+                                            <div className="flex gap-3">
+                                                <button type="button" disabled={hourlyHistoryLoading || Boolean(attendanceActionId) || Boolean(open) || completedToday || !savedHourlyRate}
+                                                    onClick={() => void recordHourlyAttendance(selectedEmployee.id, 'check-in')}
+                                                    className="flex-1 rounded-lg bg-emerald-600 px-4 py-3 font-bold text-white disabled:opacity-50">
+                                                    {attendanceActionId === `${selectedEmployee.id}-check-in` ? 'Saving...' : 'Check in'}
+                                                </button>
+                                                <button type="button" disabled={hourlyHistoryLoading || Boolean(attendanceActionId) || !open}
+                                                    onClick={() => void recordHourlyAttendance(selectedEmployee.id, 'check-out')}
+                                                    className="flex-1 rounded-lg bg-indigo-600 px-4 py-3 font-bold text-white disabled:opacity-50">
+                                                    {attendanceActionId === `${selectedEmployee.id}-check-out` ? 'Saving...' : 'Check out'}
+                                                </button>
+                                            </div>
+                                            <p className="text-xs text-slate-500">The current time is recorded automatically. Check-out creates the salary work entry.</p>
+                                        </>;
+                                    })()}
+                                </div>
                             ) : (
                                 <>
                                     {isBranchManager ? (
@@ -1290,9 +1358,9 @@ const EmployeeManagement: React.FC = () => {
                                     )}
                                 </>
                             )}
-                            <button onClick={handleAddWorkLog} className="w-full py-3 bg-indigo-600 text-white rounded-xl font-bold hover:bg-indigo-700 transition-colors">
+                            {selectedEmployee.type !== 'HourBase' && <button onClick={handleAddWorkLog} className="w-full py-3 bg-indigo-600 text-white rounded-xl font-bold hover:bg-indigo-700 transition-colors">
                                 {isBranchManager ? (managerWorkTab === 'day' ? 'Add Worked Day Entry' : 'Add Own CutBase Entry') : 'Add Work Entry'}
-                            </button>
+                            </button>}
                         </div>
                     </div>
 
@@ -1582,6 +1650,9 @@ const EmployeeManagement: React.FC = () => {
                                                 </div>
                                                 {selectedEmployee.type === 'BranchEmployee' && log.autoGenerated && (
                                                     <div className="mt-1 text-[11px] font-semibold text-emerald-600">Auto from order tracking</div>
+                                                )}
+                                                {selectedEmployee.type === 'HourBase' && log.autoGenerated && (
+                                                    <div className="mt-1 text-[11px] font-semibold text-emerald-600">Auto from attendance</div>
                                                 )}
                                             </td>
                                             <td className="px-6 py-3 text-right font-bold text-gray-900">
@@ -1979,7 +2050,7 @@ const EmployeeManagement: React.FC = () => {
                     <div className="flex flex-col gap-3 border-b border-slate-100 px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
                         <div>
                             <h2 className="text-lg font-black text-slate-900">Daily Attendance</h2>
-                            <p className="text-sm font-semibold text-slate-500">{formatAttendanceDate(today)}</p>
+                            <p className="text-sm font-semibold text-slate-500">{formatAttendanceDate(businessToday)}</p>
                         </div>
                         <button
                             onClick={loadAttendanceRows}

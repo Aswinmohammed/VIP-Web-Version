@@ -193,6 +193,7 @@ type ApiOrderItem = {
   price_per_unit: number;
   item_index?: number;
   note?: string | null;
+  cut_sheet_note?: string | null;
   is_cut: boolean;
   quality?: string | null;
   completed_quantity: number;
@@ -362,6 +363,7 @@ type ApiEmployee = {
     created_at?: string | null;
   }> | null;
   manager_order_rate?: number | string;
+  hourly_rate?: number | string | null;
   manager_settlements?: Array<{
     id?: string | null;
     period_start: string;
@@ -673,11 +675,14 @@ export async function refreshCloudSession(): Promise<RefreshedSession | null> {
 
 async function fetchWithTimeout(path: string, init: RequestInit): Promise<Response> {
   const controller = new AbortController();
+  const abortFromCaller = () => controller.abort();
+  if (init.signal?.aborted) controller.abort();
+  else init.signal?.addEventListener('abort', abortFromCaller, { once: true });
   const timeoutId = window.setTimeout(() => controller.abort(), API_TIMEOUT_MS);
   try {
     return await fetch(`${API_BASE}${path}`, {
       ...init,
-      signal: init.signal || controller.signal,
+      signal: controller.signal,
     });
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') {
@@ -686,6 +691,7 @@ async function fetchWithTimeout(path: string, init: RequestInit): Promise<Respon
     throw error;
   } finally {
     window.clearTimeout(timeoutId);
+    init.signal?.removeEventListener('abort', abortFromCaller);
   }
 }
 
@@ -884,6 +890,7 @@ function toOrderItem(item: ApiOrderItem, measurementsByLegacyId: Map<string, Mea
     itemIndex: item.item_index ?? index,
     measurements: directMeasurements.length > 0 ? directMeasurements : measurementsByLegacyId.get(clientId) || [],
     note: item.note ?? '',
+    cutSheetNote: item.cut_sheet_note ?? '',
     isCut: item.is_cut,
     quality: item.quality ?? '',
     completedQuantity: item.completed_quantity ?? 0,
@@ -1040,6 +1047,7 @@ function toEmployee(employee: ApiEmployee): Employee {
       createdAt: entry.created_at ?? undefined,
     })),
     managerOrderRate: Number(employee.manager_order_rate || 0),
+    hourlyRate: employee.hourly_rate == null ? undefined : Number(employee.hourly_rate),
     managerSettlements: (employee.manager_settlements ?? []).map((entry): ManagerSettlement => ({
       id: entry.id || `SETTLE-${entry.period_end}`,
       periodStart: entry.period_start,
@@ -1315,7 +1323,9 @@ function fromOrder(order: Order) {
   return {
     branch_id: order.branchId || null,
     customer_id: order.customerId,
-    order_number: order.id,
+    order_number: order.id || null,
+    order_number_prefix: order.numberPrefix || null,
+    creation_key: order.creationKey || null,
     order_date: order.orderDate,
     due_date: order.dueDate || null,
     status: order.status,
@@ -1345,6 +1355,7 @@ function fromOrder(order: Order) {
         sort_order: index,
       })),
       note: item.note || null,
+      cut_sheet_note: item.cutSheetNote || null,
       is_cut: Boolean(item.isCut),
       quality: item.quality || null,
       completed_quantity: Number(item.completedQuantity || 0),
@@ -1426,6 +1437,7 @@ function fromEmployee(employee: Employee) {
       created_at: toIsoDateTime(entry.createdAt || entry.effectiveFrom),
     })),
     manager_order_rate: Number(employee.managerOrderRate || 0),
+    hourly_rate: employee.hourlyRate ?? null,
     manager_settlements: (employee.managerSettlements || []).map((entry) => ({
       id: entry.id || null,
       period_start: entry.periodStart,
@@ -1689,6 +1701,21 @@ export async function fetchCloudCustomers(token: string, branchId?: string): Pro
   return response.map(toCustomer);
 }
 
+export async function fetchCloudCustomerPage(
+  token: string, branchId: string | undefined, search: string, offset: number, limit: number, signal?: AbortSignal,
+): Promise<Customer[]> {
+  const params = new URLSearchParams({ recent: 'true', offset: String(offset), limit: String(limit) });
+  if (branchId) params.set('branch_id', branchId);
+  if (search.trim()) params.set('search', search.trim());
+  const response = await apiRequest<ApiCustomer[]>(`/customers?${params}`, { headers: jsonHeaders(token), signal });
+  return response.map(toCustomer);
+}
+
+export async function fetchCloudCustomer(token: string, customerId: string): Promise<Customer> {
+  const response = await apiRequest<ApiCustomer>(`/customers/${encodeURIComponent(customerId)}`, { headers: jsonHeaders(token) });
+  return toCustomer(response);
+}
+
 export async function fetchCloudOrders(
   token: string,
   branchId?: string,
@@ -1699,6 +1726,13 @@ export async function fetchCloudOrders(
     toDate?: string;
     limit?: number;
     offset?: number;
+    emergencyOnly?: boolean;
+    dueOn?: string;
+    customerId?: string;
+    orderNumber?: string;
+    includeMeasurements?: boolean;
+    sort?: 'newest' | 'oldest';
+    signal?: AbortSignal;
   } = {},
 ): Promise<Order[]> {
   const params = new URLSearchParams();
@@ -1723,14 +1757,34 @@ export async function fetchCloudOrders(
   if (filters.offset) {
     params.set('offset', String(filters.offset));
   }
+  if (filters.emergencyOnly) params.set('emergency_only', 'true');
+  if (filters.dueOn) params.set('due_on', filters.dueOn);
+  if (filters.customerId) params.set('customer_id', filters.customerId);
+  if (filters.orderNumber) params.set('order_number', filters.orderNumber);
+  if (filters.includeMeasurements) params.set('include_measurements', 'true');
+  if (filters.sort === 'oldest') params.set('sort', 'oldest');
   const query = params.toString() ? `?${params.toString()}` : '';
-  const response = await apiRequest<ApiOrder[]>(`/orders${query}`, { headers: jsonHeaders(token) });
+  const response = await apiRequest<ApiOrder[]>(`/orders${query}`, { headers: jsonHeaders(token), signal: filters.signal });
   return response.map(toOrder);
 }
 
 export async function fetchCloudOrder(token: string, orderServerId: string): Promise<Order> {
   const response = await apiRequest<ApiOrder>(`/orders/${orderServerId}`, { headers: jsonHeaders(token) });
   return toOrder(response);
+}
+
+// Exports and bulk actions need the complete matching set, even when the list is paginated.
+export async function fetchAllCloudOrders(
+  token: string, branchId: string | undefined, filters: NonNullable<Parameters<typeof fetchCloudOrders>[2]> = {},
+): Promise<Order[]> {
+  const result: Order[] = [];
+  const limit = 100;
+  while (true) {
+    const page = await fetchCloudOrders(token, branchId, { ...filters, limit, offset: result.length });
+    result.push(...page);
+    if (page.length < limit) return result;
+    if (filters.signal?.aborted) throw new Error('Request cancelled.');
+  }
 }
 
 function toOrderDelivery(delivery: ApiOrderDelivery): OrderDelivery {
@@ -1950,6 +2004,15 @@ export async function fetchCloudTodayAttendance(token: string, branchId?: string
   const query = branchId ? `?branch_id=${encodeURIComponent(branchId)}` : '';
   const response = await apiRequest<ApiEmployeeAttendance[]>(`/employees/attendance/today${query}`, { headers: jsonHeaders(token) });
   return response.map(toEmployeeAttendance);
+}
+
+export async function setCloudEmployeeHourlyRate(token: string, employeeId: string, rate: number): Promise<number> {
+  const response = await apiRequest<{ hourly_rate: number | string }>(`/employees/${employeeId}/hourly-rate`, {
+    method: 'PUT',
+    headers: jsonHeaders(token),
+    body: JSON.stringify({ hourly_rate: rate }),
+  });
+  return Number(response.hourly_rate);
 }
 
 export async function checkInCloudEmployee(
@@ -2177,10 +2240,11 @@ export async function updateCloudEmployee(token: string, employee: Employee): Pr
   if (!isUuid(employee.id)) {
     throw new Error('Missing server employee id for update');
   }
+  const { hourly_rate: _hourlyRate, ...profile } = fromEmployee(employee);
   const response = await apiRequest<ApiEmployee>(`/employees/${employee.id}`, {
     method: 'PUT',
     headers: jsonHeaders(token),
-    body: JSON.stringify(fromEmployee(employee)),
+    body: JSON.stringify(profile),
   });
   return toEmployee(response);
 }
@@ -2804,4 +2868,24 @@ export async function deleteCloudDressPrice(token: string, itemId: string): Prom
     method: 'DELETE',
     headers: jsonHeaders(token),
   });
+}
+import type { SuggestionCatalog, SuggestionKind } from '../types';
+
+type ApiSuggestionCatalog = { quick_notes: string[]; customer_locations: string[] };
+const toSuggestionCatalog = (data: ApiSuggestionCatalog): SuggestionCatalog => ({
+  quickNotes: data.quick_notes,
+  customerLocations: data.customer_locations,
+});
+
+export async function fetchCloudSuggestions(token: string): Promise<SuggestionCatalog> {
+  return toSuggestionCatalog(await apiRequest<ApiSuggestionCatalog>('/suggestions', { headers: jsonHeaders(token) }));
+}
+
+export async function changeCloudSuggestion(token: string, kind: SuggestionKind, value: string, remove = false): Promise<SuggestionCatalog> {
+  const query = remove ? `?${new URLSearchParams({ value })}` : '';
+  return toSuggestionCatalog(await apiRequest<ApiSuggestionCatalog>(`/suggestions/${kind}${query}`, {
+    method: remove ? 'DELETE' : 'POST',
+    headers: jsonHeaders(token),
+    ...(remove ? {} : { body: JSON.stringify({ value }) }),
+  }));
 }

@@ -103,7 +103,7 @@ const Login: React.FC<LoginProps> = ({ onLogin, isLoading = false }) => {
               disabled={isLoading}
               className="w-full px-4 py-3 text-sm font-semibold text-white bg-primary-600 rounded-md hover:bg-primary-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-primary-500 transition-colors duration-300"
             >
-              {isLoading ? <span className="inline-flex items-center"><Loader2 className="w-4 h-4 mr-2 animate-spin" /> Signing in...</span> : 'Sign in'}
+              {isLoading ? <span role="status" className="inline-flex items-center"><Loader2 aria-hidden="true" className="w-4 h-4 mr-2 motion-safe:animate-spin" /> Signing in...</span> : 'Sign in'}
             </button>
           </div>
         </form>

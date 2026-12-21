@@ -27,9 +27,6 @@ export default defineConfig(({ mode }) => {
           output: {
             manualChunks: {
               'react-vendor': ['react', 'react-dom'],
-              charts: ['recharts'],
-              jspdf: ['jspdf'],
-              html2canvas: ['html2canvas'],
               icons: ['lucide-react'],
             },
           },

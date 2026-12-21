@@ -3,6 +3,22 @@
 @tailwind components;
 @tailwind utilities;
 
+.vip-skeleton {
+  border-radius: 0.5rem;
+  background: linear-gradient(100deg, #e8edf3 25%, #f6f8fb 42%, #e8edf3 60%);
+  background-size: 220% 100%;
+  animation: vip-shimmer 1.5s ease-in-out infinite;
+}
+
+@keyframes vip-shimmer {
+  from { background-position: 110% 0; }
+  to { background-position: -110% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vip-skeleton { animation: none; background: #e8edf3; }
+}
+
 body {
   margin: 0;
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Oxygen',

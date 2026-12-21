@@ -1,9 +1,13 @@
-import React, { useState, useContext } from 'react';
+import React, { useState, useContext, useEffect, useRef } from 'react';
 import { AppContext } from '../context/AppContext';
 import { Customer } from '../types';
 import { PlusCircle, Edit, Trash2, MapPin } from 'lucide-react';
 import CustomerForm from './CustomerForm';
 import AdminFilterBar from './AdminFilterBar';
+import { fetchCloudCustomerPage } from '../utils/cloudApi';
+import LoadingSkeleton from './LoadingSkeleton';
+
+const CUSTOMER_PAGE_SIZE = 50;
 
 
 const Customers: React.FC = () => {
@@ -11,15 +15,64 @@ const Customers: React.FC = () => {
   const [searchTerm, setSearchTerm] = useState('');
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState<Customer | undefined>(undefined);
+  const [search, setSearch] = useState('');
+  const [position, setPosition] = useState({ key: '', index: 0 });
+  const [customers, setCustomers] = useState<Customer[]>([]);
+  const [hasNext, setHasNext] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [revision, setRevision] = useState(0);
+  const modalOpenRef = useRef(false);
+  modalOpenRef.current = isModalOpen;
+  const token = context?.accessToken;
+  const branch = context?.activeBranchId === 'all' ? undefined : context?.activeBranchId;
+  const key = JSON.stringify([branch, search]);
+  const page = position.key === key ? position.index : 0;
+
+  useEffect(() => {
+    const timeout = window.setTimeout(() => setSearch(searchTerm.trim()), 300);
+    return () => window.clearTimeout(timeout);
+  }, [searchTerm]);
+
+  useEffect(() => {
+    if (!token) return;
+    const controller = new AbortController();
+    let inFlight = false;
+    const load = async (background = false) => {
+      if (inFlight) return;
+      inFlight = true;
+      if (!background) { setLoading(true); setCustomers([]); setHasNext(false); }
+      try {
+        const items = await fetchCloudCustomerPage(token, branch, search, page * CUSTOMER_PAGE_SIZE, CUSTOMER_PAGE_SIZE + 1, controller.signal);
+        if (controller.signal.aborted) return;
+        setCustomers(current => {
+          const next = items.slice(0, CUSTOMER_PAGE_SIZE);
+          return JSON.stringify(current) === JSON.stringify(next) ? current : next;
+        });
+        setHasNext(items.length > CUSTOMER_PAGE_SIZE);
+        setError('');
+        if (!items.length && page > 0) setPosition({ key, index: page - 1 });
+      } catch (err) {
+        if (!controller.signal.aborted) setError('Unable to load customers. Please try again.');
+      } finally {
+        inFlight = false;
+        if (!controller.signal.aborted) setLoading(false);
+      }
+    };
+    void load();
+    const interval = window.setInterval(() => { if (!document.hidden && !modalOpenRef.current) void load(true); }, 60000);
+    return () => { controller.abort(); window.clearInterval(interval); };
+  }, [token, branch, search, page, key, revision]);
 
   if (!context) return <div>Loading...</div>;
-  const { customers, saveCustomer, deleteCustomer, isAllBranchesScope, getBranchName } = context;
+  const { saveCustomer, deleteCustomer, isAllBranchesScope, getBranchName } = context;
 
   const handleSave = async (customer: Customer) => {
     try {
       await saveCustomer(editingCustomer ? { ...customer, id: editingCustomer.id } : { ...customer, id: `CUST${Date.now()}` });
       setIsModalOpen(false);
       setEditingCustomer(undefined);
+      setRevision(value => value + 1);
     } catch (error) {
       alert(error instanceof Error ? error.message : 'Unable to save customer.');
     }
@@ -29,6 +82,7 @@ const Customers: React.FC = () => {
     if (window.confirm('Are you sure you want to delete this customer?')) {
       try {
         await deleteCustomer(id);
+        setRevision(value => value + 1);
       } catch (error) {
         alert(error instanceof Error ? error.message : 'Unable to delete customer.');
       }
@@ -43,14 +97,7 @@ const Customers: React.FC = () => {
     return phone;
   };
 
-  // Logic: Reverses the array to show most recent at the top, then filters by search
-  const filteredCustomers = [...customers]
-    .reverse()
-    .filter(c =>
-      c.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      c.phone.includes(searchTerm) ||
-      c.address.toLowerCase().includes(searchTerm.toLowerCase())
-    );
+  const filteredCustomers = customers;
 
   return (
     <div className="space-y-6">
@@ -66,7 +113,14 @@ const Customers: React.FC = () => {
         onSearchChange={setSearchTerm}
         searchPlaceholder="Search name, phone, or location..."
       />
+      <div className="flex items-center justify-end gap-3 text-sm">
+        <button disabled={page === 0 || loading} onClick={() => setPosition({ key, index: page - 1 })} className="rounded border bg-white px-3 py-2 disabled:opacity-40">Previous</button>
+        <span>Page {page + 1}</span>
+        <button disabled={!hasNext || loading} onClick={() => setPosition({ key, index: page + 1 })} className="rounded border bg-white px-3 py-2 disabled:opacity-40">Next</button>
+      </div>
+      {error && <p role="alert" className="text-red-700">{error} <button className="underline" onClick={() => setRevision(value => value + 1)}>Retry</button></p>}
 
+      {loading ? <LoadingSkeleton variant="customers" /> : <>
       <div className="space-y-4 md:hidden">
         {filteredCustomers.length > 0 ? filteredCustomers.map((customer) => (
           <div key={customer.id} className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
@@ -132,6 +186,7 @@ const Customers: React.FC = () => {
           </tbody>
         </table>
       </div>
+      </>}
       {isModalOpen && <CustomerForm customer={editingCustomer} onSave={handleSave} onCancel={() => setIsModalOpen(false)} />}
     </div>
   );

@@ -5,6 +5,7 @@ import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContaine
 import { Lock, Download, Calendar, Filter, X, Receipt, ShoppingBag, History, Search, ArrowUpRight, Loader2, Ban, Scale, Coins, HelpCircle, Info, BarChart2, Phone, Tag, AlertCircle, Edit, Eye } from 'lucide-react';
 import { downloadDataUri } from '../utils/downloads';
 import { loadJsPDF } from '../utils/pdfLoaders';
+import LoadingSkeleton from './LoadingSkeleton';
 
 const COLORS = ['#2563eb', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6'];
 
@@ -937,6 +938,10 @@ const Reports: React.FC<ReportsProps> = ({ navigate }) => {
         </div>
       </div>
     );
+  }
+
+  if (context.isPageLoading) {
+    return <div className="space-y-6"><h1 className="text-3xl font-bold text-gray-800">Sales Reports</h1><LoadingSkeleton variant="reports" /></div>;
   }
 
   return (

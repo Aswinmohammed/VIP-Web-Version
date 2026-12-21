@@ -4,8 +4,11 @@ import Sidebar from './components/Sidebar';
 import Login from './components/Login';
 import { AppContext } from './context/AppContext';
 import { AccessArea, Branch, CurrentUser, Customer, DressCatalogItem, Employee, Expense, InventoryItem, MaterialSale, Order, OrderAction, Page, SalaryPayment, Settings, Supplier, SupplierPayment, SupplierPurchase, WorkLog } from './types';
+import type { SuggestionCatalog, SuggestionKind } from './types';
 import {
   clearCloudAuthSession,
+  fetchCloudSuggestions,
+  changeCloudSuggestion,
   configureCloudAuthSession,
   createCloudEmployee,
   createCloudEmployeeSalaryPayment,
@@ -76,7 +79,7 @@ const UserManagement = lazy(() => import('./components/UserManagement'));
 
 const SETTINGS_STORAGE_KEY = 'vip_tailors_cloud_settings';
 const COLLECTION_SYNC_DEBOUNCE_MS = 400;
-const CLOUD_REFRESH_INTERVAL_MS = 15000;
+const CLOUD_REFRESH_INTERVAL_MS = 60000;
 
 const DEFAULT_LOCATIONS = [
   'Kalmunai',
@@ -148,12 +151,12 @@ const ALL_DATASETS: CloudDataset[] = ['customers', 'orders', 'inventory', 'expen
 
 const PAGE_DATASETS: Record<Page, CloudDataset[]> = {
   Dashboard: ['customers', 'orders', 'inventory', 'expenses', 'materialSales', 'employees'],
-  Customers: ['customers'],
-  Orders: ['customers', 'orders', 'employees'],
+  Customers: [],
+  Orders: [],
   'Due Orders': ['customers', 'orders'],
-  'Add Order': ['customers', 'orders', 'inventory'],
-  'Edit Order': ['customers', 'orders', 'inventory'],
-  Invoice: ['customers', 'orders'],
+  'Add Order': ['inventory'],
+  'Edit Order': ['inventory'],
+  Invoice: ['inventory'],
   Inventory: ['inventory'],
   Reports: ['customers', 'orders', 'inventory', 'expenses', 'materialSales', 'employees'],
   Expenses: ['expenses'],
@@ -196,12 +199,14 @@ const App: React.FC = () => {
   const [employees, setEmployeesState] = useState<Employee[]>([]);
   const [suppliers, setSuppliersState] = useState<Supplier[]>([]);
   const [settings, setSettings] = useState<Settings>(() => withDefaultSettings());
+  const [suggestionCatalog, setSuggestionCatalog] = useState<SuggestionCatalog | null>(null);
 
   const [isBooting, setIsBooting] = useState(true);
   const [isAuthenticating, setIsAuthenticating] = useState(false);
   const [isDataLoading, setIsDataLoading] = useState(false);
   const [isInitialCloudLoadComplete, setIsInitialCloudLoadComplete] = useState(false);
   const [isPageLoading, setIsPageLoading] = useState(false);
+  const [isNavigatingOrder, setIsNavigatingOrder] = useState(false);
   const [pageLoadingLabel, setPageLoadingLabel] = useState('Loading data...');
 
   const accessTokenRef = useRef<string | null>(null);
@@ -217,6 +222,8 @@ const App: React.FC = () => {
   const suppliersRef = useRef<Supplier[]>([]);
   const employeesRef = useRef<Employee[]>([]);
   const isDataLoadingRef = useRef<boolean>(false);
+  const refreshTasksRef = useRef(new Map<string, Promise<void>>());
+  const orderNavigationRef = useRef(0);
   const branchesLoadedRef = useRef(false);
   const dressPricesLoadedRef = useRef(false);
   const isInitialCloudLoadCompleteRef = useRef(false);
@@ -246,6 +253,27 @@ const App: React.FC = () => {
   const employeePendingSyncRef = useRef<PendingCollectionSync<Employee>>({ baseline: null, next: null, timeoutId: null });
   const supplierPendingSyncRef = useRef<PendingCollectionSync<Supplier>>({ baseline: null, next: null, timeoutId: null });
   const refreshCloudDataRef = useRef<(options?: { silent?: boolean }) => Promise<void>>(async () => {});
+
+  const reloadSuggestions = useCallback(async () => {
+    if (!accessToken) return;
+    const catalog = await fetchCloudSuggestions(accessToken);
+    if (accessTokenRef.current === accessToken) setSuggestionCatalog(catalog);
+  }, [accessToken]);
+
+  const changeSuggestion = useCallback(async (kind: SuggestionKind, value: string, remove = false) => {
+    if (!accessToken) throw new Error('Please sign in again.');
+    const catalog = await changeCloudSuggestion(accessToken, kind, value, remove);
+    if (accessTokenRef.current === accessToken) setSuggestionCatalog(catalog);
+  }, [accessToken]);
+
+  useEffect(() => {
+    setSuggestionCatalog(null);
+    if (!accessToken) return;
+    void reloadSuggestions().catch(error => console.warn('Unable to load suggestions', error));
+    const onFocus = () => { void reloadSuggestions().catch(() => {}); };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [accessToken, reloadSuggestions]);
 
   useEffect(() => {
     accessTokenRef.current = accessToken;
@@ -701,19 +729,21 @@ const App: React.FC = () => {
 
     try {
       const fetchEpoch = mutationEpochRef.current;
-      const loadedEntries = await Promise.all(
+      const loadedEntries = await Promise.allSettled(
         datasets.map(async (dataset) => {
           const cacheKey = getScopeCacheKey(dataset, scope);
           const data = await fetchDataset(dataset, token, scope);
-          return { dataset, cacheKey, data };
+          if (!hasPendingLocalSync() && mutationEpochRef.current === fetchEpoch &&
+              activeDatasetCacheKeysRef.current[dataset] === cacheKey) {
+            writeDatasetCache(dataset, cacheKey, data as DatasetCacheEntry[CloudDataset]);
+            applyDatasetState(dataset, data as DatasetCacheEntry[CloudDataset]);
+          }
         }),
       );
-
-      if (!hasPendingLocalSync() && mutationEpochRef.current === fetchEpoch) {
-        loadedEntries.forEach(({ dataset, cacheKey, data }) => {
-          writeDatasetCache(dataset, cacheKey, data as DatasetCacheEntry[CloudDataset]);
-          applyDatasetState(dataset, data as DatasetCacheEntry[CloudDataset]);
-        });
+      const failures = loadedEntries.filter((entry): entry is PromiseRejectedResult => entry.status === 'rejected');
+      if (failures.length) {
+        failures.forEach(entry => console.error('Dataset load failed:', entry.reason));
+      } else if (!hasPendingLocalSync() && mutationEpochRef.current === fetchEpoch) {
         lastCloudRefreshAtRef.current = Date.now();
       }
     } catch (error) {
@@ -741,19 +771,20 @@ const App: React.FC = () => {
       throw new Error('Select a branch before saving a customer.');
     }
 
-    const payload = { ...customer, branchId };
-    const saved = isUuid(customer.id) ? await updateCloudCustomer(token, payload) : await createCloudCustomer(token, payload);
+    beginMutation();
+    try {
+      const payload = { ...customer, branchId };
+      const saved = isUuid(customer.id) ? await updateCloudCustomer(token, payload) : await createCloudCustomer(token, payload);
 
-    setCustomersState((current) => {
-      const existingIndex = current.findIndex((item) => item.id === customer.id || item.id === saved.id);
-      if (existingIndex === -1) {
-        return [...current, saved];
-      }
-      return current.map((item, index) => (index === existingIndex ? saved : item));
-    });
+      setCustomersState((current) => {
+        const existingIndex = current.findIndex((item) => item.id === customer.id || item.id === saved.id);
+        if (existingIndex === -1) return [...current, saved];
+        return current.map((item, index) => (index === existingIndex ? saved : item));
+      });
 
-    return saved;
-  }, [resolveWritableBranchId]);
+      return saved;
+    } finally { endMutation(); }
+  }, [resolveWritableBranchId, beginMutation, endMutation]);
 
   const deleteCustomerRecord = useCallback(async (customerId: string) => {
     const token = accessTokenRef.current;
@@ -761,11 +792,12 @@ const App: React.FC = () => {
       throw new Error('You are not logged in.');
     }
 
-    if (isUuid(customerId)) {
-      await deleteCloudCustomer(token, customerId);
-    }
-    setCustomersState((current) => current.filter((customer) => customer.id !== customerId));
-  }, []);
+    beginMutation();
+    try {
+      if (isUuid(customerId)) await deleteCloudCustomer(token, customerId);
+      setCustomersState((current) => current.filter((customer) => customer.id !== customerId));
+    } finally { endMutation(); }
+  }, [beginMutation, endMutation]);
 
   const saveOrder = useCallback(async (order: Order) => {
     const token = accessTokenRef.current;
@@ -778,32 +810,37 @@ const App: React.FC = () => {
       throw new Error('Select a branch before saving an order.');
     }
 
-    const payload = { ...order, branchId };
-    const saved = order.serverId ? await updateCloudOrder(token, payload) : await createCloudOrder(token, payload);
+    beginMutation();
+    try {
+      const payload = { ...order, branchId };
+      const saved = order.serverId ? await updateCloudOrder(token, payload) : await createCloudOrder(token, payload);
 
-    setOrdersState((current) => {
-      const existingIndex = current.findIndex((item) => item.id === order.id || item.serverId === order.serverId || item.serverId === saved.serverId);
-      if (existingIndex === -1) {
-        return [...current, saved];
-      }
-      return current.map((item, index) => (index === existingIndex ? saved : item));
-    });
+      setOrdersState((current) => {
+        const existingIndex = current.findIndex((item) => item.id === order.id ||
+          Boolean(order.serverId && item.serverId === order.serverId) ||
+          Boolean(saved.serverId && item.serverId === saved.serverId));
+        if (existingIndex === -1) return [...current, saved];
+        return current.map((item, index) => (index === existingIndex ? saved : item));
+      });
 
-    return saved;
-  }, [resolveWritableBranchId]);
+      return saved;
+    } finally { endMutation(); }
+  }, [resolveWritableBranchId, beginMutation, endMutation]);
 
-  const deleteOrderRecord = useCallback(async (orderId: string) => {
+  const deleteOrderRecord = useCallback(async (orderId: string, serverId?: string) => {
     const token = accessTokenRef.current;
     if (!token) {
       throw new Error('You are not logged in.');
     }
 
-    const existingOrder = orders.find((order) => order.id === orderId);
-    if (existingOrder?.serverId) {
-      await deleteCloudOrder(token, existingOrder.serverId);
-    }
-    setOrdersState((current) => current.filter((order) => order.id !== orderId));
-  }, [orders]);
+    beginMutation();
+    try {
+      const existingOrder = orders.find((order) => order.id === orderId);
+      const targetServerId = serverId || existingOrder?.serverId;
+      if (targetServerId) await deleteCloudOrder(token, targetServerId);
+      setOrdersState((current) => current.filter((order) => order.id !== orderId));
+    } finally { endMutation(); }
+  }, [orders, beginMutation, endMutation]);
 
   const saveInventoryItem = useCallback(async (item: InventoryItem) => {
     const token = accessTokenRef.current;
@@ -1908,6 +1945,26 @@ const App: React.FC = () => {
   }, [customers, orders, inventory, expenses, materialSales, employees, suppliers, writeDatasetCache]);
 
   const navigateTo = (newPage: Page, orderId?: string) => {
+    const navigation = ++orderNavigationRef.current;
+    setIsNavigatingOrder(false);
+    if ((newPage === 'Edit Order' || newPage === 'Invoice') && orderId && accessTokenRef.current) {
+      setIsNavigatingOrder(true);
+      void fetchCloudOrders(accessTokenRef.current, undefined, {
+        orderNumber: orderId, includeMeasurements: true, limit: 1,
+      }).then(([order]) => {
+        if (navigation !== orderNavigationRef.current) return;
+        if (!order) throw new Error('Order not found or access denied.');
+        setOrdersState(current => [...current.filter(item => item.id !== order.id), order]);
+        setEditingOrderId(newPage === 'Edit Order' ? orderId : null);
+        setViewingInvoiceId(newPage === 'Invoice' ? orderId : null);
+        setPage(newPage);
+      }).catch(error => {
+        if (navigation === orderNavigationRef.current) window.alert(getErrorMessage(error));
+      }).finally(() => {
+        if (navigation === orderNavigationRef.current) setIsNavigatingOrder(false);
+      });
+      return;
+    }
     if (newPage === 'Edit Order' && orderId) setEditingOrderId(orderId);
     else setEditingOrderId(null);
     if (newPage === 'Invoice' && orderId) setViewingInvoiceId(orderId);
@@ -1989,10 +2046,14 @@ const App: React.FC = () => {
       return;
     }
 
+    const refreshKey = [page, activeBranchIdRef.current, currentUserRef.current?.id].join('|');
+    const existing = refreshTasksRef.current.get(refreshKey);
+    if (existing) return existing;
+    const task = (async () => {
     try {
       const [loadedBranches] = await Promise.all([
         ensureBranchesLoaded(),
-        loadDressPrices(!isSilent || !dressPricesLoadedRef.current),
+        loadDressPrices(!dressPricesLoadedRef.current),
       ]);
       const resolvedScope = resolveBranchScope(loadedBranches);
 
@@ -2025,6 +2086,13 @@ const App: React.FC = () => {
       if (!isSilent) {
         setIsDataLoading(false);
       }
+    }
+    })();
+    refreshTasksRef.current.set(refreshKey, task);
+    try {
+      await task;
+    } finally {
+      if (refreshTasksRef.current.get(refreshKey) === task) refreshTasksRef.current.delete(refreshKey);
     }
   }, [clearSession, ensureBranchesLoaded, hasPendingLocalSync, loadDressPrices, loadPageDatasets, page, resolveBranchScope]);
 
@@ -2121,7 +2189,7 @@ const App: React.FC = () => {
       setRefreshToken(session.refreshToken);
       setCurrentUser(session.currentUser);
       setActiveBranchId(nextBranchId);
-      setPage('Orders');
+      setPage('Add Order');
     } finally {
       setIsAuthenticating(false);
     }
@@ -2226,7 +2294,8 @@ const App: React.FC = () => {
       materialSales, setMaterialSales,
       employees, setEmployees,
       suppliers, setSuppliers,
-      settings, setSettings
+      settings, setSettings,
+      suggestionCatalog, reloadSuggestions, changeSuggestion
     }}>
       <div className="flex flex-col h-screen print:h-auto bg-gray-100 print:bg-white">
         <div className="flex flex-1 overflow-hidden print:overflow-visible">
@@ -2234,10 +2303,10 @@ const App: React.FC = () => {
             <Sidebar navigate={navigateTo} currentPage={page} onLogout={handleLogout} />
           </div>
           <main className="relative flex-1 p-6 sm:p-8 overflow-y-auto print:p-0 print:overflow-visible print:h-auto">
-            {isPageLoading && (
+            {(isPageLoading || isNavigatingOrder) && (
               <div className="mb-4 inline-flex items-center rounded-full border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-slate-600 shadow-sm">
                 <Loader2 className="mr-2 h-4 w-4 animate-spin text-primary-600" />
-                {pageLoadingLabel}
+                {isNavigatingOrder ? 'Loading order details...' : pageLoadingLabel}
               </div>
             )}
             <Suspense fallback={(

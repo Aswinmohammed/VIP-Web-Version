@@ -7,7 +7,7 @@ import uuid
 
 from backend.app.api.routers import employees
 from backend.app.dependencies import AuthenticatedActor
-from backend.app.models import UserRole
+from backend.app.models import EmployeeType, UserRole
 from backend.app.schemas import (
     EmployeeAttendanceCheckInInput,
     EmployeeAttendanceCheckOutInput,
@@ -154,7 +154,7 @@ def test_create_employee_salary_payment_reuses_existing_legacy_id(monkeypatch):
 
 def test_check_in_employee_with_custom_date_and_time(monkeypatch):
     actor = make_actor()
-    employee = SimpleNamespace(id=uuid.uuid4(), name="John", branch_id=uuid.uuid4())
+    employee = SimpleNamespace(id=uuid.uuid4(), name="John", branch_id=uuid.uuid4(), type=EmployeeType.CUT_BASE)
     db = DummySession(None)
 
     target_date = date(2026, 4, 15)
@@ -184,7 +184,7 @@ def test_check_in_employee_with_custom_date_and_time(monkeypatch):
 
 def test_check_out_employee_with_custom_date_and_time(monkeypatch):
     actor = make_actor()
-    employee = SimpleNamespace(id=uuid.uuid4(), name="John", branch_id=uuid.uuid4())
+    employee = SimpleNamespace(id=uuid.uuid4(), name="John", branch_id=uuid.uuid4(), type=EmployeeType.CUT_BASE)
     target_date = date(2026, 4, 15)
     check_in_time = datetime(2026, 4, 15, 8, 30, 0, tzinfo=timezone.utc)
     existing_attendance = SimpleNamespace(
@@ -196,6 +196,7 @@ def test_check_out_employee_with_custom_date_and_time(monkeypatch):
         check_in_at=check_in_time,
         check_out_at=None,
         checked_out_by=None,
+        hourly_rate=None,
     )
     db = DummySession(existing_attendance)
 

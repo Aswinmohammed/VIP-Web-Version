@@ -1,5 +1,6 @@
 import React, { useContext, useEffect, useMemo, useState } from 'react';
 import { AppContext } from '../context/AppContext';
+import SuggestionSettings from './SuggestionSettings';
 import { ACCESS_AREAS, AccessArea, Branch, BranchPieceRate, DressCatalogItem, Employee, ORDER_ACTIONS, OrderAction, TenantUser } from '../types';
 import { createCloudBranch, createCloudUser, deleteCloudBranch, deleteCloudUser, fetchCloudUsers, updateCloudBranch, updateCloudUser } from '../utils/cloudApi';
 import {
@@ -525,6 +526,8 @@ const UserManagement: React.FC = () => {
           <p className="text-sm font-semibold text-indigo-900">{currentUser.username}</p>
         </div>
       </div>
+
+      <SuggestionSettings />
 
       <div className="grid gap-8 lg:grid-cols-2">
         <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">

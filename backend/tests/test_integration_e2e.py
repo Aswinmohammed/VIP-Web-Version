@@ -211,6 +211,137 @@ def _login(client: ASGIClient, username: str, password: str = "secret123") -> tu
     return headers, data
 
 
+def test_e2e_paginated_orders_customers_and_creation_retry(integration_env):
+    client, seed = integration_env
+    headers, _ = _login(client, "akk_admin")
+    customer_ids = []
+    for name in ("Alpha", "Bravo", "Charlie"):
+        status, _, body = client.post("/api/v1/customers", headers=headers, json_body={
+            "branch_id": seed["akk_branch_id"], "name": name, "phone": "0771234567",
+        })
+        assert status == 201, body.decode()
+        customer_ids.append(json.loads(body)["id"])
+    for index, customer_id in enumerate(customer_ids):
+        payload = {
+            "branch_id": seed["akk_branch_id"], "customer_id": customer_id,
+            "order_number_prefix": "AKK-ORD-", "creation_key": str(uuid.uuid4()),
+            "order_date": "2026-12-05", "status": "Hold",
+            "items": [{"dress_type": "Shirt", "quantity": 1, "price_per_unit": 100,
+                       "measurements": [{"name": "Neck", "value": "15"}]}],
+        }
+        status, _, body = client.post("/api/v1/orders", headers=headers, json_body=payload)
+        assert status == 201, body.decode()
+        created = json.loads(body)
+        assert created["order_number"] == f"AKK-ORD-{index + 1:04d}"
+        status, _, body = client.post("/api/v1/orders", headers=headers, json_body=payload)
+        assert status == 201, body.decode()
+        assert json.loads(body)["id"] == created["id"]
+
+    status, _, body = client.get("/api/v1/orders", headers=headers,
+                                 query={"limit": "2", "offset": "0", "sort": "oldest"})
+    assert status == 200, body.decode()
+    first = json.loads(body)
+    assert len(first) == 2 and first[0]["measurements_included"] is False
+    status, _, body = client.get("/api/v1/orders", headers=headers,
+                                 query={"limit": "2", "offset": "2", "sort": "oldest"})
+    assert status == 200, body.decode()
+    last = json.loads(body)
+    assert len(last) == 1 and last[0]["id"] not in {item["id"] for item in first}
+    status, _, body = client.get("/api/v1/orders", headers=headers,
+                                 query={"search": "Charlie", "include_measurements": "true"})
+    assert status == 200, body.decode()
+    found = json.loads(body)
+    assert len(found) == 1 and found[0]["items"][0]["measurements"][0]["value"] == "15"
+    status, _, body = client.get("/api/v1/customers", headers=headers,
+                                 query={"search": "Bravo", "limit": "1"})
+    assert status == 200 and json.loads(body)[0]["id"] == customer_ids[1]
+    status, _, _ = client.get("/api/v1/orders", headers=headers, query={"branch_id": seed["hub_branch_id"]})
+    assert status == 403
+
+
+def test_e2e_hourly_attendance_preserves_check_in_rate(integration_env):
+    client, seed = integration_env
+    headers, _ = _login(client, "admin")
+    status, _, body = client.post("/api/v1/employees", headers=headers, json_body={
+        "branch_id": seed["akk_branch_id"], "name": "Hourly test", "type": "HourBase",
+    })
+    assert status == 201, body.decode()
+    employee_id = json.loads(body)["id"]
+    base = f"/api/v1/employees/{employee_id}"
+    status, _, _ = client.post(f"{base}/attendance/check-in", headers=headers)
+    assert status == 400
+    status, _, body = client.put(f"{base}/hourly-rate", headers=headers, json_body={"hourly_rate": 250})
+    assert status == 200, body.decode()
+    check_in = {"attendance_date": "2026-12-10", "check_in_at": "2026-12-10T03:30:00Z"}
+    status, _, body = client.post(f"{base}/attendance/check-in", headers=headers, json_body=check_in)
+    assert status == 200, body.decode()
+    status, _, _ = client.post(f"{base}/attendance/check-in", headers=headers, json_body=check_in)
+    assert status == 409
+    status, _, _ = client.put(f"{base}/hourly-rate", headers=headers, json_body={"hourly_rate": 500})
+    assert status == 200
+    check_out = {"attendance_date": "2026-12-10", "check_out_at": "2026-12-10T05:00:00Z"}
+    status, _, body = client.post(f"{base}/attendance/check-out", headers=headers, json_body=check_out)
+    assert status == 200, body.decode()
+    assert Decimal(json.loads(body)["hourly_rate"]) == 250
+    status, _, _ = client.post(f"{base}/attendance/check-out", headers=headers, json_body=check_out)
+    assert status == 409
+    status, _, body = client.get("/api/v1/employees", headers=headers)
+    assert status == 200, body.decode()
+    logs = next(employee for employee in json.loads(body) if employee["id"] == employee_id)["work_logs"]
+    assert len(logs) == 1 and Decimal(logs[0]["total_amount"]) == 375
+    # An older employee edit form must not erase attendance-generated pay.
+    status, _, body = client.put(base, headers=headers, json_body={
+        "branch_id": seed["akk_branch_id"], "name": "Renamed", "type": "HourBase",
+        "work_logs": [], "salary_payments": [],
+    })
+    assert status == 200, body.decode()
+    saved = json.loads(body)
+    assert Decimal(saved["hourly_rate"]) == 500
+    assert len(saved["work_logs"]) == 1 and Decimal(saved["work_logs"][0]["total_amount"]) == 375
+
+
+def test_e2e_order_notes_remain_separate_on_older_client_edit(integration_env):
+    client, seed = integration_env
+    headers, _ = _login(client, "admin")
+    status, _, body = client.post("/api/v1/customers", headers=headers, json_body={
+        "branch_id": seed["akk_branch_id"], "name": "Notes test", "phone": "0771234567",
+    })
+    assert status == 201, body.decode()
+    item = {"dress_type": "Shirt", "quantity": 1, "price_per_unit": 100,
+            "note": "Internal only", "cut_sheet_note": "Cut instruction"}
+    payload = {"branch_id": seed["akk_branch_id"], "customer_id": json.loads(body)["id"],
+               "order_date": "2026-12-05", "status": "Hold", "items": [item]}
+    status, _, body = client.post("/api/v1/orders", headers=headers, json_body=payload)
+    assert status == 201, body.decode()
+    order = json.loads(body)
+    assert order["items"][0]["note"] == "Internal only"
+    assert order["items"][0]["cut_sheet_note"] == "Cut instruction"
+    item["id"] = order["items"][0]["id"]
+    del item["cut_sheet_note"]
+    item["note"] = "Updated internal note"
+    status, _, body = client.put(f"/api/v1/orders/{order['id']}", headers=headers, json_body=payload)
+    assert status == 200, body.decode()
+    updated = json.loads(body)["items"][0]
+    assert updated["note"] == "Updated internal note" and updated["cut_sheet_note"] == "Cut instruction"
+
+
+def test_e2e_shared_suggestion_permissions_and_duplicates(integration_env):
+    client, _ = integration_env
+    master, _ = _login(client, "admin")
+    branch, _ = _login(client, "akk_admin")
+    path = "/api/v1/suggestions/customer-locations"
+    status, _, _ = client.post(path, headers=branch, json_body={"value": "New Town"})
+    assert status == 403
+    status, _, body = client.post(path, headers=master, json_body={"value": "New Town"})
+    assert status == 200 and "New Town" in json.loads(body)["customer_locations"]
+    status, _, _ = client.post(path, headers=master, json_body={"value": "new town"})
+    assert status == 409
+    status, _, body = client.get("/api/v1/suggestions", headers=branch)
+    assert status == 200 and "New Town" in json.loads(body)["customer_locations"]
+    status, _, body = client.delete(path, headers=master, query={"value": "New Town"})
+    assert status == 200 and "New Town" not in json.loads(body)["customer_locations"]
+
+
 def test_e2e_auth_rbac_and_branch_isolation(integration_env):
     client, seed = integration_env
 
@@ -1259,7 +1390,7 @@ def test_alembic_single_head_and_dress_catalog_rls_safe_for_branch_admin(integra
 
     alembic_cfg = Config("alembic.ini")
     script = ScriptDirectory.from_config(alembic_cfg)
-    assert script.get_heads() == ["0008_branch_manager_salary"]
+    assert script.get_heads() == ["0012_suggestion_catalogs"]
 
     client, _ = integration_env
     override_get_db = client.app.dependency_overrides[get_db]

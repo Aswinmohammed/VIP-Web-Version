@@ -19,6 +19,10 @@ class Settings(BaseSettings):
     access_token_expires_minutes: int = 60
     refresh_token_expires_days: int = 7
     sql_echo: bool = False
+    performance_diagnostics: bool = False
+    db_pool_size: int = Field(default=30, ge=1, le=100)
+    db_max_overflow: int = Field(default=50, ge=0, le=100)
+    db_pool_timeout: int = Field(default=30, ge=1, le=300)
     create_tables_on_startup: bool = False
     cors_allow_origins: Annotated[list[str], NoDecode] = Field(default_factory=lambda: [
         "http://localhost:3000",

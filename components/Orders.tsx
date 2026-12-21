@@ -4,13 +4,14 @@ import { AppContext } from '../context/AppContext';
 import { Order, Page, OrderItem, Measurement } from '../types';
 import { PlusCircle, Search, Eye, Edit, Trash2, Scissors, X, Printer, CheckSquare, Download, Loader2, StickyNote, Filter, Phone, Package, PhoneCall, Copy, Check, BellRing, MessageSquare, Send, Tag } from 'lucide-react';
 import DressQuantityTracker from './DressQuantityTracker';
-import { fetchCloudOrder, fetchCloudOrders, fetchProductionNotifications, fetchCloudOrderSearch, sendCloudOrderSms, sendCloudPackedOrdersSms } from '../utils/cloudApi';
+import { fetchCloudOrder, fetchCloudOrders, fetchAllCloudOrders, fetchProductionNotifications, sendCloudOrderSms, sendCloudPackedOrdersSms } from '../utils/cloudApi';
 import AdminFilterBar from './AdminFilterBar';
 import { downloadDataUri } from '../utils/downloads';
 import { calculateOrderTotals } from '../utils/orderUtils';
 import { printLabel } from '../utils/labelPrinter';
 import { loadHtml2Canvas, loadJsPDF } from '../utils/pdfLoaders';
 import { isDueTomorrowInProgress } from '../utils/orderFeatureUtils';
+import LoadingSkeleton from './LoadingSkeleton';
 
 const OWNER_CONTACT_PHONE = '077 777 0811';
 const OWNER_CONTACT_INDENT = '                             ';
@@ -27,6 +28,9 @@ const formatOrderId = (id: string) => {
 };
 
 const PRODUCTION_NOTIFICATION_REFRESH_MS = 20000;
+const ORDER_PAGE_SIZE = 25;
+const ORDER_REFRESH_MS = 30000;
+const ORDER_PAGE_CACHE_MS = 10000;
 
 const CopyButton: React.FC<{ text: string }> = ({ text }: { text: string }) => {
   const [copied, setCopied] = useState(false);
@@ -360,10 +364,10 @@ const MeasurementModal: React.FC<{ order: Order; customerName: string; customerP
                     </div>
                   ))}
                 </div>
-                {item.note && (
+                {item.cutSheetNote && (
                   <div className="mt-8 p-5 bg-amber-50 border border-amber-100 rounded-2xl text-sm italic text-amber-900 flex items-start">
                     <StickyNote size={18} className="mr-3 shrink-0 text-amber-500" />
-                    <span>{item.note}</span>
+                    <span className="whitespace-pre-wrap">{item.cutSheetNote}</span>
                   </div>
                 )}
               </div>
@@ -473,7 +477,7 @@ const MeasurementModal: React.FC<{ order: Order; customerName: string; customerP
             <div className="meas-display" style={{ marginBottom: '2mm', paddingLeft: '2mm' }}>
               ({item.measurements.map(m => m.value || '--').join(', ')})
             </div>
-            <div className="notes-box bold" style={{ width: '70mm', height: '25mm', border: '1px solid #999', margin: '2mm 0', padding: '2mm', fontSize: '12px', overflow: 'hidden' }}>{item.note || ''}</div>
+            <div className="notes-box bold" style={{ width: '70mm', height: '25mm', border: '1px solid #999', margin: '2mm 0', padding: '2mm', fontSize: '12px', overflow: 'hidden', whiteSpace: 'pre-wrap' }}>{item.cutSheetNote || ''}</div>
             <div className="sheet-divider"></div>
 
           </div>
@@ -595,7 +599,7 @@ const CompletedModal: React.FC<CompletedModalProps> = ({ onClose, fromDate, toDa
       if (!modalSearch) return true;
       const cust = customers.find(cu => cu.id === o.customerId);
       const searchLower = modalSearch.toLowerCase();
-      return o.id.toLowerCase().includes(searchLower) || (cust?.name || '').toLowerCase().includes(searchLower) || (cust?.phone || '').toLowerCase().includes(searchLower);
+      return o.id.toLowerCase().includes(searchLower) || (o.customerName || cust?.name || '').toLowerCase().includes(searchLower) || (o.customerPhone || cust?.phone || '').toLowerCase().includes(searchLower);
     });
 
     const handleSendAllPackingSms = async () => {
@@ -634,18 +638,19 @@ const CompletedModal: React.FC<CompletedModalProps> = ({ onClose, fromDate, toDa
       }
     };
 
-    const handleActionCalled = (orderId: string, clear: boolean = false) => {
-      setOrders(prev => prev.map(o => {
-        if (o.id !== orderId) return o;
-        if (clear) return { ...o, isCalled: false, calledTimestamp: undefined, callHistory: [] };
-        const now = new Date().toISOString();
-        return {
-          ...o,
-          isCalled: true,
-          calledTimestamp: now,
-          callHistory: [...(o.callHistory || []), now]
-        };
-      }));
+    const handleActionCalled = async (orderId: string, clear: boolean = false) => {
+      const order = orders.find(item => item.id === orderId);
+      if (!order) return;
+      const now = new Date().toISOString();
+      const updated = clear
+        ? { ...order, isCalled: false, calledTimestamp: undefined, callHistory: [] }
+        : { ...order, isCalled: true, calledTimestamp: now, callHistory: [...(order.callHistory || []), now] };
+      try {
+        await context.saveOrder(updated);
+        setOrders(prev => prev.map(item => item.id === orderId ? updated : item));
+      } catch (error) {
+        alert(error instanceof Error ? error.message : 'Unable to save call status.');
+      }
     };
 
   const computeFinal = (o: Order) => {
@@ -754,7 +759,7 @@ const CompletedModal: React.FC<CompletedModalProps> = ({ onClose, fromDate, toDa
 
       completedOrders.forEach((o, idx) => {
         checkNewPage(10);
-        const cust = customers.find(cu => cu.id === o.customerId);
+      const cust = customers.find(cu => cu.id === o.customerId);
         const c = computeFinal(o);
         sumTotal += c.final;
         sumBalance += c.balance;
@@ -770,11 +775,11 @@ const CompletedModal: React.FC<CompletedModalProps> = ({ onClose, fromDate, toDa
 
         // Name (truncate if too long)
         pdf.setFont('helvetica', 'bold');
-        const name = cust?.name || 'Unknown';
+        const name = o.customerName || cust?.name || 'Unknown';
         pdf.text(name.length > 25 ? name.substring(0, 22) + '...' : name, margin + 3, yPos + 6);
 
         pdf.setFont('helvetica', 'normal');
-        pdf.text(formatPhoneNumber(cust?.phone || ''), margin + 55, yPos + 6);
+        pdf.text(formatPhoneNumber(o.customerPhone || cust?.phone || ''), margin + 55, yPos + 6);
 
         pdf.setFontSize(8);
         pdf.setFont('helvetica', 'bold');
@@ -922,12 +927,12 @@ const CompletedModal: React.FC<CompletedModalProps> = ({ onClose, fromDate, toDa
                             </button>
                           )}
                         </div>
-                        <span>{cust?.name || 'Unknown'}</span>
+                        <span>{o.customerName || cust?.name || 'Unknown'}</span>
                       </div>
                     </td>
                     <td className="px-4 py-4 text-indigo-600 font-black">
                       <div className="flex items-center text-sm">
-                        <Phone size={14} className="mr-2" /> {formatPhoneNumber(cust?.phone || '')}
+                        <Phone size={14} className="mr-2" /> {formatPhoneNumber(o.customerPhone || cust?.phone || '')}
                       </div>
                       {o.isCalled && (
                         <div className="mt-1.5 flex items-center text-[9px] text-emerald-700 font-black bg-emerald-100/50 w-fit px-2 py-0.5 rounded-full border border-emerald-200 uppercase tracking-tighter shadow-sm animate-in fade-in slide-in-from-top-1">
@@ -1012,8 +1017,8 @@ const CompletedModal: React.FC<CompletedModalProps> = ({ onClose, fromDate, toDa
               const c = computeFinal(o);
               return (
                 <div key={o.id} className="item-row">
-                  <p className="text-md bold uppercase">{cust?.name || 'Unknown'}</p>
-                  <p className="text-md bold">TEL: {formatPhoneNumber(cust?.phone || '')}</p>
+                  <p className="text-md bold uppercase">{o.customerName || cust?.name || 'Unknown'}</p>
+                  <p className="text-md bold">TEL: {formatPhoneNumber(o.customerPhone || cust?.phone || '')}</p>
                   <div className="flex justify-between text-sm">
                     <span>ID: {formatOrderId(o.id)}</span>
                     <span>Date: {o.orderDate}</span>
@@ -1060,15 +1065,54 @@ const CompletedModal: React.FC<CompletedModalProps> = ({ onClose, fromDate, toDa
 };
 
 
+const PackedOrdersModal: React.FC<CompletedModalProps> = (props) => {
+  const context = useContext(AppContext);
+  const [orders, setOrders] = useState<Order[]>([]);
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(true);
+  const token = context?.accessToken;
+  const branchId = context?.activeBranchId === 'all' ? undefined : context?.activeBranchId;
+  useEffect(() => {
+    if (!token) return;
+    const controller = new AbortController();
+    fetchAllCloudOrders(token, branchId, { statusFilter: 'Packed', signal: controller.signal })
+      .then(items => { if (!controller.signal.aborted) setOrders(items); })
+      .catch(() => { if (!controller.signal.aborted) setError('Unable to load the calling list. Close and try again.'); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [token, branchId]);
+  if (!context) return null;
+  if (loading || error) return <div role="dialog" className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60">
+    <div className="rounded-xl bg-white p-6">
+      <p>{error || 'Loading calling list...'}</p>
+      <button className="mt-3 underline" onClick={props.onClose}>Close</button>
+    </div>
+  </div>;
+  return <AppContext.Provider value={{ ...context, orders, setOrders }}>
+    <CompletedModal {...props} />
+  </AppContext.Provider>;
+};
+
 const Orders: React.FC<OrdersProps> = ({ navigate }) => {
   const context = useContext(AppContext);
+  const [orders, setOrdersState] = useState<Order[]>([]);
+  const pageCacheRef = useRef(new Map<string, { orders: Order[]; hasNext: boolean; loadedAt: number }>());
+  const orderChangesRef = useRef(0);
+  const pendingOrderWritesRef = useRef(0);
+  const setOrders = useCallback<React.Dispatch<React.SetStateAction<Order[]>>>((value) => {
+    orderChangesRef.current += 1;
+    pageCacheRef.current.clear();
+    setOrdersState(value);
+  }, []);
   const [searchTerm, setSearchTerm] = useState('');
   const [debouncedSearchTerm, setDebouncedSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('All');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
-  // Server-side search state — null means "no active filter, show context.orders"
-  const [searchResults, setSearchResults] = useState<Order[] | null>(null);
+  const [pagePosition, setPagePosition] = useState({ key: '', index: 0 });
+  const [sortOrder, setSortOrder] = useState<'newest' | 'oldest'>('newest');
+  const [hasNextPage, setHasNextPage] = useState(false);
+  const [reloadVersion, setReloadVersion] = useState(0);
   const [isSearching, setIsSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [viewingMeasurementsOrder, setViewingMeasurementsOrder] = useState<Order | null>(null);
@@ -1078,7 +1122,22 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
   const [isGeneratingEmergencyPdf, setIsGeneratingEmergencyPdf] = useState(false);
 
   if (!context) return <div>Loading...</div>;
-  const { orders, setOrders, customers, currentUser, activeBranchId, accessToken, currentBranch, canAccessPage, canUseOrderAction, branches, isAllBranchesScope, getBranchName, employees, setEmployees } = context;
+  const { customers, currentUser, activeBranchId, accessToken, currentBranch, canAccessPage, canUseOrderAction, branches, isAllBranchesScope, getBranchName } = context;
+  const savePageOrder = async (order: Order) => {
+    pageCacheRef.current.clear();
+    pendingOrderWritesRef.current += 1;
+    orderChangesRef.current += 1;
+    try {
+      const saved = await context.saveOrder(order);
+      setOrders(prev => prev.map(item => item.id === order.id ? saved : item));
+      return saved;
+    } catch (error) {
+      setReloadVersion(value => value + 1);
+      throw error;
+    } finally {
+      pendingOrderWritesRef.current -= 1;
+    }
+  };
 
   const customersById = useMemo(() => new Map(customers.map((c) => [c.id, c])), [customers]);
   const getCustomerName = useCallback((order: Order) => order.customerName || customersById.get(order.customerId)?.name || 'Unknown', [customersById]);
@@ -1112,82 +1171,88 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
     return () => window.clearTimeout(timeoutId);
   }, [searchTerm]);
 
-  // ── Server-side search / filter ──────────────────────────────────────────
-  // Fires whenever the debounced search term, status filter, or date range changes.
-  // When all filters are cleared we revert to showing context.orders (no API call).
+  const orderDataBranchFilter = activeBranchId === 'all' ? undefined : activeBranchId || undefined;
+  const queryKey = JSON.stringify([orderDataBranchFilter, debouncedSearchTerm, statusFilter, fromDate, toDate, sortOrder]);
+  const pageIndex = pagePosition.key === queryKey ? pagePosition.index : 0;
+  const hasActiveFilter = Boolean(debouncedSearchTerm || statusFilter !== 'All' || fromDate || toDate);
+  const setPageIndex = (index: number) => setPagePosition({ key: queryKey, index });
+  const tomorrow = new Date();
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  const tomorrowDate = [tomorrow.getFullYear(), String(tomorrow.getMonth() + 1).padStart(2, '0'), String(tomorrow.getDate()).padStart(2, '0')].join('-');
+  const pauseRefreshRef = useRef(false);
+  pauseRefreshRef.current = completedModalOpen || Boolean(viewingMeasurementsOrder || trackingOrder);
+
   useEffect(() => {
-    const hasActiveFilter =
-      debouncedSearchTerm !== '' ||
-      statusFilter !== 'All' ||
-      fromDate !== '' ||
-      toDate !== '';
+    pageCacheRef.current.clear();
+  }, [accessToken]);
 
-    if (!hasActiveFilter) {
-      // No filter active — show global context.orders without an extra API call
-      setSearchResults(null);
+  useEffect(() => {
+    if (!accessToken || statusFilter === 'Due') return;
+    const controller = new AbortController();
+    const cacheKey = JSON.stringify([queryKey, pageIndex, statusFilter === 'Urgent' ? tomorrowDate : '']);
+    let inFlight = false;
+    const load = async (background = false) => {
+      if (inFlight || controller.signal.aborted || pendingOrderWritesRef.current > 0) return;
+      inFlight = true;
+      const version = orderChangesRef.current;
+      if (!background) {
+        setIsSearching(true);
+        setSearchError(null);
+        setOrdersState([]);
+        setHasNextPage(false);
+      }
+      try {
+        const results = await fetchCloudOrders(accessToken, orderDataBranchFilter, {
+          search: debouncedSearchTerm || undefined,
+          fromDate: fromDate || undefined,
+          toDate: toDate || undefined,
+          statusFilter: statusFilter === 'All' || statusFilter === 'Emergency' ? undefined
+            : statusFilter === 'Urgent' ? 'In Progress' : statusFilter as Order['status'],
+          emergencyOnly: statusFilter === 'Emergency',
+          dueOn: statusFilter === 'Urgent' ? tomorrowDate : undefined,
+          sort: sortOrder,
+          limit: ORDER_PAGE_SIZE + 1,
+          offset: pageIndex * ORDER_PAGE_SIZE,
+          signal: controller.signal,
+        });
+        if (!controller.signal.aborted && version === orderChangesRef.current && !pendingOrderWritesRef.current) {
+          const page = results.slice(0, ORDER_PAGE_SIZE);
+          pageCacheRef.current.delete(cacheKey);
+          pageCacheRef.current.set(cacheKey, { orders: page, hasNext: results.length > ORDER_PAGE_SIZE, loadedAt: Date.now() });
+          if (pageCacheRef.current.size > 20) {
+            const oldest = pageCacheRef.current.keys().next().value;
+            if (oldest !== undefined) pageCacheRef.current.delete(oldest);
+          }
+          setOrdersState(current => JSON.stringify(current) === JSON.stringify(page) ? current : page);
+          setHasNextPage(results.length > ORDER_PAGE_SIZE);
+          setSearchError(null);
+          if (results.length === 0 && pageIndex > 0) setPagePosition({ key: queryKey, index: pageIndex - 1 });
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          console.error('Order page failed:', error);
+          setSearchError('Unable to refresh orders. Please try again.');
+        }
+      } finally {
+        inFlight = false;
+        if (!controller.signal.aborted) setIsSearching(false);
+      }
+    };
+    const cached = pageCacheRef.current.get(cacheKey);
+    if (cached && Date.now() - cached.loadedAt < ORDER_REFRESH_MS) {
+      setOrdersState(cached.orders);
+      setHasNextPage(cached.hasNext);
       setSearchError(null);
-      return;
+      setIsSearching(false);
+      if (Date.now() - cached.loadedAt >= ORDER_PAGE_CACHE_MS) void load(true);
+    } else {
+      void load();
     }
-
-    if (!accessToken) return;
-
-    // 'Due' navigates to a different page — no search needed here
-    if (statusFilter === 'Due') return;
-
-    let cancelled = false;
-    setIsSearching(true);
-    setSearchError(null);
-
-    const orderDataBranchFilter = (currentUser?.role === 'master_admin' || isAllBranchesScope)
-      ? (activeBranchId === 'all' ? undefined : activeBranchId)
-      : (activeBranchId || undefined);
-
-    const searchFilters = {
-      search: debouncedSearchTerm || undefined,
-      fromDate: fromDate || undefined,
-      toDate: toDate || undefined,
-    };
-    const loadResults = async (): Promise<Order[]> => {
-      if (statusFilter !== 'Emergency' && statusFilter !== 'Urgent') {
-        return fetchCloudOrderSearch(accessToken, orderDataBranchFilter, {
-          ...searchFilters, statusFilter: statusFilter as Order['status'] | 'All',
-        });
-      }
-      // Fetch every page before applying the local emergency or due-date condition.
-      const results: Order[] = [];
-      const limit = 1000;
-      while (!cancelled) {
-        const page = await fetchCloudOrders(accessToken, orderDataBranchFilter, {
-          ...searchFilters, statusFilter: statusFilter === 'Urgent' ? 'In Progress' : undefined,
-          limit, offset: results.length,
-        });
-        results.push(...page);
-        if (page.length < limit) break;
-      }
-      return results;
-    };
-    loadResults()
-      .then((results) => {
-        if (cancelled) return;
-        // These filters depend on client-side order fields, so apply them after search.
-        const filtered = statusFilter === 'Emergency'
-          ? results.filter((o) => o.emergency && o.status !== 'Delivered' && o.status !== 'Packed' && o.status !== 'Due')
-          : statusFilter === 'Urgent'
-            ? results.filter(isDueTomorrowInProgress)
-            : results;
-        setSearchResults(filtered);
-        setIsSearching(false);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        console.error('Order search failed:', err);
-        setSearchError('Search failed. Showing cached results.');
-        setSearchResults(null);
-        setIsSearching(false);
-      });
-
-    return () => { cancelled = true; };
-  }, [debouncedSearchTerm, statusFilter, fromDate, toDate, accessToken, activeBranchId, currentUser, isAllBranchesScope]);
+    const interval = window.setInterval(() => {
+      if (!document.hidden && !pauseRefreshRef.current) void load(true);
+    }, ORDER_REFRESH_MS);
+    return () => { controller.abort(); window.clearInterval(interval); };
+  }, [accessToken, orderDataBranchFilter, debouncedSearchTerm, statusFilter, fromDate, toDate, sortOrder, pageIndex, queryKey, tomorrowDate, reloadVersion]);
 
   useEffect(() => {
     const canLoadProductionNotifications =
@@ -1241,7 +1306,7 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
     // Persist to backend
     try {
       if (context.saveOrder) {
-        await context.saveOrder(updatedOrder);
+        await savePageOrder(updatedOrder);
       }
     } catch (e) {
       console.error('Failed to persist cut toggle:', e);
@@ -1261,7 +1326,7 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
     // Persist to backend
     try {
       if (context.saveOrder) {
-        await context.saveOrder(updatedOrder);
+        await savePageOrder(updatedOrder);
       }
     } catch (e) {
       console.error('Failed to persist mark all cut:', e);
@@ -1278,7 +1343,7 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
     // Persist to backend so server state stays in sync
     try {
       if (context.saveOrder) {
-        await context.saveOrder(updatedOrder);
+        await savePageOrder(updatedOrder);
       }
     } catch (e) {
       console.error('Failed to persist status update:', e);
@@ -1292,17 +1357,20 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
     if (!order) return;
     // Optimistic update
     setOrders(orders.filter((o) => o.id !== id));
+    pendingOrderWritesRef.current += 1;
     // Also clear from search results if active
-    setSearchResults((prev) => prev ? prev.filter((o) => o.id !== id) : null);
+
     // Persist deletion to backend
     try {
       if (context.deleteOrder) {
-        await context.deleteOrder(order);
+        await context.deleteOrder(order.id, order.serverId);
       }
     } catch (e) {
       console.error('Failed to delete order on server:', e);
       // Restore the order in local state on failure
       setOrders((prev) => [order, ...prev]);
+    } finally {
+      pendingOrderWritesRef.current -= 1;
     }
   };
 
@@ -1332,7 +1400,7 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
     // Persist to backend
     try {
       if (context.saveOrder) {
-        await context.saveOrder(updatedOrder);
+        await savePageOrder(updatedOrder);
       }
     } catch (e) {
       console.error('Failed to persist tracking update:', e);
@@ -1348,7 +1416,7 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
     // Persist to backend
     try {
       if (context.saveOrder) {
-        await context.saveOrder(updatedOrder);
+        await savePageOrder(updatedOrder);
       }
     } catch (e) {
       console.error('Failed to persist packed status:', e);
@@ -1361,18 +1429,7 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
   // When a search/filter is active: use server-side results (searchResults).
   // When no filter is active:       fall back to context.orders (full in-memory list).
   // The sort is maintained from the backend (order_date DESC, created_at DESC).
-  const filteredOrders = useMemo(() => {
-    const source = searchResults ?? orders;
-    return [...source].sort((a, b) => {
-      const dateDiff = new Date(b.orderDate).getTime() - new Date(a.orderDate).getTime();
-      if (dateDiff !== 0) return dateDiff;
-      const getNum = (idStr: string | number) => {
-        const match = String(idStr).match(/\d+/);
-        return match ? parseInt(match[0], 10) : 0;
-      };
-      return getNum(b.id) - getNum(a.id);
-    });
-  }, [searchResults, orders]);
+  const filteredOrders = orders;
 
   const showAddOrderButton = canAccessPage('Add Order');
   const canOpenCutSheet = canUseOrderAction('cut_sheet');
@@ -1403,9 +1460,12 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
     if (isGeneratingEmergencyPdf) return;
     setIsGeneratingEmergencyPdf(true);
 
-    const emergencyOrders = filteredOrders; // already filtered to Emergency by statusFilter
-
     try {
+      if (!accessToken) return;
+      const emergencyOrders = await fetchAllCloudOrders(accessToken, orderDataBranchFilter, {
+        search: debouncedSearchTerm || undefined, fromDate: fromDate || undefined,
+        toDate: toDate || undefined, emergencyOnly: true, sort: sortOrder,
+      });
       const jsPDF = await loadJsPDF();
       const pdf = new jsPDF('p', 'mm', 'a4');
       const pageWidth = pdf.internal.pageSize.getWidth();
@@ -1572,6 +1632,28 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
           ) : null
         }
       />
+      <div className="flex flex-wrap items-center justify-between gap-3 text-sm text-slate-600">
+        <label className="flex items-center gap-2">Order
+          <select value={sortOrder} onChange={event => setSortOrder(event.target.value as 'newest' | 'oldest')}
+            className="rounded-lg border border-slate-200 bg-white px-3 py-2">
+            <option value="newest">Newest first</option>
+            <option value="oldest">Oldest first</option>
+          </select>
+        </label>
+        <div className="flex items-center gap-3">
+          <button disabled={pageIndex === 0 || isSearching} onClick={() => setPageIndex(pageIndex - 1)}
+            className="rounded-lg border bg-white px-3 py-2 disabled:opacity-40">Previous</button>
+          <span>Page {pageIndex + 1}</span>
+          <button disabled={!hasNextPage || isSearching} onClick={() => setPageIndex(pageIndex + 1)}
+            className="rounded-lg border bg-white px-3 py-2 disabled:opacity-40">Next</button>
+        </div>
+      </div>
+      {searchError && <div role="alert" className="text-sm text-red-700">
+        {searchError} <button className="underline" onClick={() => {
+          pageCacheRef.current.clear();
+          setReloadVersion(value => value + 1);
+        }}>Retry</button>
+      </div>}
 
       {branchNotifications.length > 0 && (
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
@@ -1597,8 +1679,7 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
         </div>
       )}
 
-
-
+      {isSearching && filteredOrders.length === 0 ? <LoadingSkeleton variant="orders" /> : <>
       <div className="space-y-4 md:hidden">
         {filteredOrders.length > 0 ? filteredOrders.map((order) => (
           <div key={order.id} className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
@@ -1656,7 +1737,7 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
           <div className="rounded-2xl border border-dashed border-slate-200 bg-white p-10 text-center text-sm italic text-slate-400">
             {searchError
               ? searchError
-              : searchResults !== null
+              : hasActiveFilter
               ? 'No orders match your search.'
               : 'No orders found.'}
           </div>
@@ -1767,7 +1848,7 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
               <tr><td colSpan={7} className="px-6 py-12 text-center text-gray-500 italic">
                 {searchError
                   ? searchError
-                  : searchResults !== null
+                  : hasActiveFilter
                   ? 'No orders match your search.'
                   : 'No orders found matching your filters.'}
               </td></tr>
@@ -1775,6 +1856,7 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
           </tbody>
         </table>
       </div>
+      </>}
       </div>
 
       {viewingMeasurementsOrder && (
@@ -1788,7 +1870,7 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
           onUpdateStatus={handleUpdateStatus}
         />
       )}
-      {completedModalOpen && <CompletedModal onClose={() => setCompletedModalOpen(false)} fromDate={fromDate} toDate={toDate} navigate={navigate} />}
+      {completedModalOpen && <PackedOrdersModal onClose={() => setCompletedModalOpen(false)} fromDate={fromDate} toDate={toDate} navigate={navigate} />}
       {trackingOrder && (
         <DressQuantityTracker
           order={trackingOrder}
@@ -1810,7 +1892,7 @@ const Orders: React.FC<OrdersProps> = ({ navigate }) => {
               // Persist to backend
               try {
                 if (context.saveOrder) {
-                  await context.saveOrder(updatedOrder);
+                  await savePageOrder(updatedOrder);
                 }
               } catch (e) {
                 console.error('Failed to persist completed status:', e);

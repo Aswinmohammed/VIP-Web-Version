@@ -195,6 +195,7 @@ export interface OrderItem {
   itemIndex?: number;
   measurements: Measurement[];
   note?: string;
+  cutSheetNote?: string;
   isCut?: boolean;
   quality?: string;
   completedQuantity?: number;
@@ -253,6 +254,8 @@ export interface OrderDelivery {
 
 export interface Order {
   id: string;
+  numberPrefix?: string;
+  creationKey?: string;
   serverId?: string;
   // Added branchId for multi-branch operation support
   branchId?: string;
@@ -303,6 +306,13 @@ export interface Expense {
   amount: number;
   date: string;
 }
+
+export interface SuggestionCatalog {
+  quickNotes: string[];
+  customerLocations: string[];
+}
+
+export type SuggestionKind = 'quick-notes' | 'customer-locations';
 
 export interface Settings {
   appExpiryDate?: string;
@@ -413,6 +423,7 @@ export interface Employee {
   branchPieceRateHistory?: BranchPieceRate[];
   managerDailyRateHistory?: BranchPieceRate[];
   managerOrderRate?: number;
+  hourlyRate?: number;
   managerSettlements?: ManagerSettlement[];
   workLogs: WorkLog[];
   salaryPayments: SalaryPayment[];

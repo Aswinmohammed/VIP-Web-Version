@@ -1,6 +1,7 @@
 import React, { useState, useContext, useMemo, useRef, useEffect } from 'react';
 import { Customer } from '../types';
 import { AppContext } from '../context/AppContext';
+import { Loader2 } from 'lucide-react';
 
 interface CustomerFormProps {
     customer?: Customer;
@@ -10,7 +11,7 @@ interface CustomerFormProps {
 
 const CustomerForm: React.FC<CustomerFormProps> = ({ customer, onSave, onCancel }) => {
     const context = useContext(AppContext);
-    const { settings, setSettings } = context || {};
+    const { settings, suggestionCatalog } = context || {};
     
     const [formData, setFormData] = useState<Customer>(
         customer || { id: '', branchId: '', name: '', phone: '', address: '', email: '' }
@@ -20,7 +21,7 @@ const CustomerForm: React.FC<CustomerFormProps> = ({ customer, onSave, onCancel 
     const [isSubmitting, setIsSubmitting] = useState(false);
     const suggestionRef = useRef<HTMLDivElement>(null);
 
-    const locations = useMemo(() => settings?.locations || [], [settings?.locations]);
+    const locations = useMemo(() => suggestionCatalog?.customerLocations ?? settings?.locations ?? [], [suggestionCatalog, settings?.locations]);
 
     const filteredLocations = useMemo(() => {
         if (!formData.address) return [];
@@ -77,18 +78,6 @@ const CustomerForm: React.FC<CustomerFormProps> = ({ customer, onSave, onCancel 
         setIsSubmitting(true);
         
         try {
-            // Auto-add new location to settings if not exists
-            if (formData.address && settings && setSettings) {
-                const trimmedLoc = formData.address.trim();
-                const exists = settings.locations?.some(l => l.toLowerCase() === trimmedLoc.toLowerCase());
-                if (!exists && trimmedLoc) {
-                    setSettings({
-                        ...settings,
-                        locations: [...(settings.locations || []), trimmedLoc]
-                    });
-                }
-            }
-
             await onSave(formData);
         } finally {
             setIsSubmitting(false);
@@ -172,7 +161,7 @@ const CustomerForm: React.FC<CustomerFormProps> = ({ customer, onSave, onCancel 
                             disabled={isSubmitting}
                             className="px-6 py-2.5 text-sm font-bold text-white bg-[#1d4ed8] rounded-lg shadow-sm hover:bg-blue-700 active:scale-95 transition-all"
                         >
-                            {isSubmitting ? 'Saving...' : 'Save Customer'}
+                            {isSubmitting ? <span role="status" className="inline-flex items-center"><Loader2 aria-hidden="true" className="mr-2 h-4 w-4 motion-safe:animate-spin" /> Saving...</span> : 'Save Customer'}
                         </button>
                     </div>
                 </form>

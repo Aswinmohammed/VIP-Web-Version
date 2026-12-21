@@ -1,5 +1,6 @@
 
 import { createContext, Dispatch, SetStateAction } from 'react';
+import { SuggestionCatalog, SuggestionKind } from '../types';
 import { Branch, CurrentUser, Customer, DressCatalogItem, Order, InventoryItem, Expense, Settings, MaterialSale, Employee, SalaryPayment, Supplier, SupplierPayment, SupplierPurchase, WorkLog, OrderAction, Page } from '../types';
 
 interface AppContextType {
@@ -17,7 +18,7 @@ interface AppContextType {
   saveCustomer: (customer: Customer) => Promise<Customer>;
   deleteCustomer: (customerId: string) => Promise<void>;
   saveOrder: (order: Order) => Promise<Order>;
-  deleteOrder: (orderId: string) => Promise<void>;
+  deleteOrder: (orderId: string, serverId?: string) => Promise<void>;
   saveInventoryItem: (item: InventoryItem) => Promise<InventoryItem>;
   deleteInventoryItem: (itemId: string) => Promise<void>;
   saveEmployeeRecord: (employee: Employee) => Promise<Employee>;
@@ -56,6 +57,9 @@ interface AppContextType {
   setSuppliers: Dispatch<SetStateAction<Supplier[]>>;
   settings: Settings;
   setSettings: Dispatch<SetStateAction<Settings>>;
+  suggestionCatalog: SuggestionCatalog | null;
+  reloadSuggestions: () => Promise<void>;
+  changeSuggestion: (kind: SuggestionKind, value: string, remove?: boolean) => Promise<void>;
 }
 
 export const AppContext = createContext<AppContextType | undefined>(undefined);

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import uuid
 from collections import OrderedDict
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import delete, func, or_, select
@@ -11,12 +12,13 @@ from sqlalchemy.orm import Session, selectinload
 
 from backend.app.database import get_db
 from backend.app.dependencies import AuthenticatedActor, apply_branch_scope, ensure_branch_in_tenant, get_current_actor, resolve_branch_scope
-from backend.app.models import Employee, EmployeeAttendance, EmployeeSalaryPayment, EmployeeWorkLog
+from backend.app.models import Employee, EmployeeAttendance, EmployeeSalaryPayment, EmployeeWorkLog, EmployeeType
 from backend.app.schemas import (
     EmployeeAttendanceCheckInInput,
     EmployeeAttendanceCheckOutInput,
     EmployeeAttendanceRead,
     EmployeeCreate,
+    EmployeeHourlyRateInput,
     EmployeeRead,
     EmployeeSalaryPaymentInput,
     EmployeeSalaryPaymentRead,
@@ -27,6 +29,7 @@ from backend.app.schemas import (
 
 
 router = APIRouter(prefix="/employees", tags=["employees"])
+BUSINESS_TIMEZONE = timezone(timedelta(hours=5, minutes=30), "Asia/Colombo")
 
 
 def _normalize_piece_rates(piece_rates: dict[str, object] | None) -> dict[str, float]:
@@ -152,7 +155,7 @@ def _get_employee_or_404(db: Session, actor: AuthenticatedActor, employee_id: uu
 
 
 def _today() -> date:
-    return datetime.now(timezone.utc).date()
+    return datetime.now(BUSINESS_TIMEZONE).date()
 
 
 def _now() -> datetime:
@@ -192,6 +195,7 @@ def _serialize_attendance(
         attendance_date=attendance.attendance_date if attendance else _today(),
         check_in_at=attendance.check_in_at if attendance else None,
         check_out_at=attendance.check_out_at if attendance else None,
+        hourly_rate=attendance.hourly_rate if attendance else None,
         worked_days=worked_days,
     )
 
@@ -312,10 +316,13 @@ def _apply_salary_payment_payload(
 
 
 def _replace_employee_children(db: Session, actor: AuthenticatedActor, employee: Employee, payload: EmployeeCreate) -> None:
+    # Attendance-generated pay is recorded independently of the employee edit
+    # form. A stale form must not erase or rewrite a newly checked-out shift.
     db.execute(
         delete(EmployeeWorkLog).where(
             EmployeeWorkLog.employee_id == employee.id,
             EmployeeWorkLog.tenant_id == actor.tenant_id,
+            or_(EmployeeWorkLog.legacy_id.is_(None), ~EmployeeWorkLog.legacy_id.startswith("HOUR-ATT-")),
         )
     )
     db.execute(
@@ -330,6 +337,8 @@ def _replace_employee_children(db: Session, actor: AuthenticatedActor, employee:
     salary_payments_to_insert = _dedupe_items_by_legacy_id(payload.salary_payments, lambda payment: payment.id)
 
     for work_log_payload in work_logs_to_insert:
+        if work_log_payload.id and work_log_payload.id.startswith("HOUR-ATT-"):
+            continue
         db.add(
             EmployeeWorkLog(
                 tenant_id=actor.tenant_id,
@@ -406,6 +415,7 @@ def create_employee(
         branch_piece_rate_history=_normalize_rate_history(payload.branch_piece_rate_history),
         manager_daily_rate_history=_normalize_rate_history(payload.manager_daily_rate_history),
         manager_order_rate=payload.manager_order_rate,
+        hourly_rate=payload.hourly_rate,
         manager_settlements=_normalize_manager_settlements(payload.manager_settlements),
         joined_date=payload.joined_date,
     )
@@ -424,6 +434,7 @@ def update_employee(
     db: Session = Depends(get_db),
 ) -> Employee:
     employee = _get_employee_or_404(db, actor, employee_id)
+    _lock_hourly_employee(db, employee)
     scoped_branch_id = resolve_branch_scope(actor, payload.branch_id or employee.branch_id)
     if scoped_branch_id is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="branch_id is required")
@@ -438,11 +449,51 @@ def update_employee(
     employee.branch_piece_rate_history = _normalize_rate_history(payload.branch_piece_rate_history)
     employee.manager_daily_rate_history = _normalize_rate_history(payload.manager_daily_rate_history)
     employee.manager_order_rate = payload.manager_order_rate
+    if "hourly_rate" in payload.model_fields_set:
+        employee.hourly_rate = payload.hourly_rate
     employee.manager_settlements = _normalize_manager_settlements(payload.manager_settlements)
     employee.joined_date = payload.joined_date
     _replace_employee_children(db, actor, employee, payload)
     db.commit()
+    db.expire(employee, ["work_logs", "salary_payments"])
     return _get_employee_or_404(db, actor, employee.id)
+
+
+@router.put("/{employee_id}/hourly-rate", response_model=EmployeeHourlyRateInput)
+def set_employee_hourly_rate(
+    employee_id: uuid.UUID,
+    payload: EmployeeHourlyRateInput,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    db: Session = Depends(get_db),
+) -> EmployeeHourlyRateInput:
+    employee = _get_employee_or_404(db, actor, employee_id)
+    _lock_hourly_employee(db, employee)
+    if employee.type != EmployeeType.HOUR_BASE:
+        raise HTTPException(status_code=400, detail="Hourly rate applies to Hour Base employees only")
+    employee.hourly_rate = payload.hourly_rate
+    db.commit()
+    return payload
+
+
+def _lock_hourly_employee(db: Session, employee: Employee) -> None:
+    if employee.type == EmployeeType.HOUR_BASE:
+        db.execute(select(Employee.id).where(Employee.id == employee.id).with_for_update())
+        db.refresh(employee, attribute_names=["hourly_rate"])
+
+
+def _open_hourly_attendance(db: Session, actor: AuthenticatedActor, employee: Employee) -> EmployeeAttendance | None:
+    return db.scalar(
+        select(EmployeeAttendance).where(
+            EmployeeAttendance.tenant_id == actor.tenant_id,
+            EmployeeAttendance.employee_id == employee.id,
+            EmployeeAttendance.check_in_at.is_not(None),
+            EmployeeAttendance.check_out_at.is_(None),
+        ).order_by(EmployeeAttendance.attendance_date.desc()).limit(1)
+    )
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
 
 @router.get("/attendance/today", response_model=list[EmployeeAttendanceRead])
@@ -473,6 +524,19 @@ def list_today_attendance(
         )
     ) if employee_ids else []
     attendance_by_employee = {row.employee_id: row for row in attendance_rows}
+    hourly_ids = [employee.id for employee in employees if employee.type == EmployeeType.HOUR_BASE]
+    if hourly_ids:
+        open_shifts = db.scalars(
+            select(EmployeeAttendance).where(
+                EmployeeAttendance.tenant_id == actor.tenant_id,
+                EmployeeAttendance.employee_id.in_(hourly_ids),
+                EmployeeAttendance.attendance_date < today,
+                EmployeeAttendance.check_in_at.is_not(None),
+                EmployeeAttendance.check_out_at.is_(None),
+            ).order_by(EmployeeAttendance.attendance_date.desc())
+        )
+        for shift in open_shifts:
+            attendance_by_employee.setdefault(shift.employee_id, shift)
     worked_day_counts = _attendance_worked_day_counts(db, actor, employee_ids)
 
     return [
@@ -524,10 +588,16 @@ def check_in_employee(
     db: Session = Depends(get_db),
 ) -> EmployeeAttendanceRead:
     employee = _get_employee_or_404(db, actor, employee_id)
+    _lock_hourly_employee(db, employee)
     target_date = payload.attendance_date if (payload and payload.attendance_date) else _today()
     target_time = payload.check_in_at if (payload and payload.check_in_at) else _now()
 
     attendance = _get_date_attendance(db, actor, employee.id, target_date)
+    if employee.type == EmployeeType.HOUR_BASE:
+        if not employee.hourly_rate or employee.hourly_rate <= 0:
+            raise HTTPException(status_code=400, detail="Set the hourly salary rate before checking in")
+        if _open_hourly_attendance(db, actor, employee) or (attendance and attendance.check_in_at):
+            raise HTTPException(status_code=409, detail="This employee already has a check-in for this shift or date")
     if attendance and attendance.check_in_at:
         attendance.check_in_at = target_time
         db.commit()
@@ -546,11 +616,15 @@ def check_in_employee(
         db.add(attendance)
 
     attendance.check_in_at = target_time
+    if employee.type == EmployeeType.HOUR_BASE:
+        attendance.hourly_rate = employee.hourly_rate
 
     try:
         db.commit()
     except IntegrityError:
         db.rollback()
+        if employee.type == EmployeeType.HOUR_BASE:
+            raise HTTPException(status_code=409, detail="Attendance was already recorded. Refresh and try again.")
         attendance = _get_date_attendance(db, actor, employee.id, target_date)
         if not attendance:
             raise
@@ -570,13 +644,37 @@ def check_out_employee(
     db: Session = Depends(get_db),
 ) -> EmployeeAttendanceRead:
     employee = _get_employee_or_404(db, actor, employee_id)
+    _lock_hourly_employee(db, employee)
     target_date = payload.attendance_date if (payload and payload.attendance_date) else _today()
     target_time = payload.check_out_at if (payload and payload.check_out_at) else _now()
 
-    attendance = _get_date_attendance(db, actor, employee.id, target_date)
+    attendance = (
+        _open_hourly_attendance(db, actor, employee)
+        if employee.type == EmployeeType.HOUR_BASE and not (payload and payload.attendance_date)
+        else _get_date_attendance(db, actor, employee.id, target_date)
+    )
     if not attendance or not attendance.check_in_at:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Employee must check in before check out")
 
+    if employee.type == EmployeeType.HOUR_BASE:
+        if attendance.check_out_at:
+            raise HTTPException(status_code=409, detail="This shift has already been checked out")
+        rate = attendance.hourly_rate or employee.hourly_rate
+        if not rate or rate <= 0:
+            raise HTTPException(status_code=400, detail="Set the hourly salary rate before checking out")
+        seconds = Decimal(str((_as_utc(target_time) - _as_utc(attendance.check_in_at)).total_seconds()))
+        if seconds <= 0:
+            raise HTTPException(status_code=400, detail="Check-out must be after check-in")
+        start = _as_utc(attendance.check_in_at).astimezone(BUSINESS_TIMEZONE).strftime("%H:%M")
+        end = _as_utc(target_time).astimezone(BUSINESS_TIMEZONE).strftime("%H:%M")
+        amount = (seconds * rate / Decimal(3600)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        db.add(EmployeeWorkLog(
+            tenant_id=actor.tenant_id, branch_id=employee.branch_id, employee_id=employee.id,
+            legacy_id=f"HOUR-ATT-{attendance.id}", dress_type=f"Hour Based ({start} - {end})",
+            quantity=1, unit_price=rate, total_amount=amount, work_date=attendance.attendance_date,
+            recorded_at=target_time, start_hour=start, end_hour=end, salary_per_hour=rate, auto_generated=True,
+        ))
+        attendance.hourly_rate = rate
     attendance.check_out_at = target_time
     attendance.checked_out_by = actor.id
     db.commit()

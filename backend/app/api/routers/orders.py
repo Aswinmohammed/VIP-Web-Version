@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import uuid
+import re
 from datetime import date, datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
+from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response, status
 from fastapi.responses import JSONResponse
-from sqlalchemy import func, or_, select
+from sqlalchemy import Numeric, cast, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from backend.app.database import SessionLocal, get_db
 from backend.app.dependencies import (
@@ -22,6 +24,7 @@ from backend.app.dependencies import (
 from backend.app.models import Branch, Customer, InventoryItem, MeasurementSet, MeasurementValue, Order, OrderDelivery, OrderDeliveryItem, OrderDeliveryPaymentAllocation, OrderItem, OrderStatus, Payment
 from backend.app.schemas import OrderCreate, OrderDeliveryCreate, OrderDeliveryPaymentAllocationCreate, OrderDeliveryRead, OrderRead, OrderStatusUpdate, PaymentInput, PaymentRead, ProductionNotificationRead
 from backend.app.services.pdf import render_invoice_pdf
+from backend.app.services.performance import time_serialization
 from backend.app.services.sms import (
     dispatch_sms_logs_now,
     is_order_ready_status,
@@ -92,6 +95,29 @@ def _normalize_order_status_filter(value: str | OrderStatus | None) -> OrderStat
     if not status_value:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Unsupported order status filter: {value}")
     return status_value
+
+
+def _lock_order_allocation(db: Session, tenant_id: uuid.UUID) -> None:
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": tenant_id.int & ((1 << 63) - 1)})
+
+
+def _allocate_order_number(db: Session, tenant_id: uuid.UUID, prefix: str) -> str:
+    # Serialize allocation within a tenant until the order transaction commits.
+    _lock_order_allocation(db, tenant_id)
+    if db.get_bind().dialect.name == "postgresql":
+        # Aggregate in PostgreSQL rather than transferring the entire order history.
+        pattern = f"^{prefix}([0-9]+)$"
+        highest = db.scalar(select(func.max(cast(func.substring(Order.order_number, pattern), Numeric))).where(
+            Order.tenant_id == tenant_id, Order.order_number.startswith(prefix, autoescape=True),
+        )) or 0
+        return f"{prefix}{int(highest) + 1:04d}"
+    numbers = db.scalars(select(Order.order_number).where(
+        Order.tenant_id == tenant_id, Order.order_number.startswith(prefix, autoescape=True),
+    ))
+    pattern = re.compile(re.escape(prefix) + r"(\d+)$")
+    highest = max((int(match.group(1)) for number in numbers if (match := pattern.fullmatch(number))), default=0)
+    return f"{prefix}{highest + 1:04d}"
 
 
 def _digits_only(value: str | None) -> str:
@@ -205,6 +231,7 @@ def _serialize_order(order: Order, include_measurements: bool = True) -> dict:
                 "price_per_unit": item.price_per_unit,
                 "item_index": item.item_index,
                 "note": item.note,
+                "cut_sheet_note": item.cut_sheet_note,
                 "is_cut": item.is_cut,
                 "quality": item.quality,
                 "completed_quantity": item.completed_quantity,
@@ -545,6 +572,8 @@ def _replace_order_payload(db: Session, actor: AuthenticatedActor, order: Order,
             order_item.price_per_unit = item_payload.price_per_unit
             order_item.item_index = item_payload.item_index
             order_item.note = item_payload.note
+            if "cut_sheet_note" in item_payload.model_fields_set:
+                order_item.cut_sheet_note = item_payload.cut_sheet_note
             order_item.is_cut = item_payload.is_cut
             order_item.quality = item_payload.quality
             order_item.completed_quantity = item_payload.completed_quantity
@@ -567,6 +596,7 @@ def _replace_order_payload(db: Session, actor: AuthenticatedActor, order: Order,
                 price_per_unit=item_payload.price_per_unit,
                 item_index=item_payload.item_index,
                 note=item_payload.note,
+                cut_sheet_note=item_payload.cut_sheet_note,
                 is_cut=item_payload.is_cut,
                 quality=item_payload.quality,
                 completed_quantity=item_payload.completed_quantity,
@@ -623,31 +653,53 @@ def list_orders(
     branch_id: uuid.UUID | None = Query(default=None),
     status_filter: str | None = Query(default=None),
     customer_id: uuid.UUID | None = Query(default=None),
+    order_number: str | None = Query(default=None, max_length=120),
     search: str | None = Query(default=None, min_length=1, max_length=120),
     from_date: date | None = Query(default=None),
     to_date: date | None = Query(default=None),
+    emergency_only: bool = Query(default=False),
+    due_on: date | None = Query(default=None),
+    sort: Literal["newest", "oldest"] = Query(default="newest"),
     limit: int | None = Query(default=None, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
     include_measurements: bool = Query(default=False),
     actor: AuthenticatedActor = Depends(get_current_actor),
     db: Session = Depends(get_db),
 ) -> list[dict]:
-    stmt = select(Order).options(
-        *_order_load_options(include_measurements=include_measurements)
-    ).order_by(
-        Order.order_date.desc(),
-        Order.created_at.desc(),
-    )
+    # Join the two scalar relationships in the listing query to avoid extra
+    # database round trips on every status change. Collections stay batched.
+    options = [
+        selectinload(Order.items),
+        selectinload(Order.payments),
+        joinedload(Order.customer),
+        joinedload(Order.branch_rel),
+    ]
+    if include_measurements:
+        options.append(selectinload(Order.measurement_sets).selectinload(MeasurementSet.values))
+    stmt = select(Order).options(*options).order_by(*(
+        (Order.order_date.asc(), Order.created_at.asc(), Order.id.asc())
+        if sort == "oldest" else
+        (Order.order_date.desc(), Order.created_at.desc(), Order.id.desc())
+    ))
     stmt = _apply_order_scope(stmt, db, actor, branch_id)
     normalized_status_filter = _normalize_order_status_filter(status_filter)
     if normalized_status_filter is not None:
         stmt = stmt.where(Order.status == normalized_status_filter)
     if customer_id is not None:
         stmt = stmt.where(Order.customer_id == customer_id)
+    if order_number is not None:
+        stmt = stmt.where(Order.order_number == order_number)
     if from_date is not None:
         stmt = stmt.where(Order.order_date >= from_date)
     if to_date is not None:
         stmt = stmt.where(Order.order_date <= to_date)
+    if emergency_only:
+        stmt = stmt.where(
+            Order.emergency.is_(True),
+            Order.status.notin_([OrderStatus.DELIVERED, OrderStatus.PACKED, OrderStatus.DUE]),
+        )
+    if due_on is not None:
+        stmt = stmt.where(Order.due_date == due_on)
     if search:
         search_text = search.strip()
         search_digits = _digits_only(search_text)
@@ -662,7 +714,9 @@ def list_orders(
         stmt = stmt.offset(offset)
     if limit is not None:
         stmt = stmt.limit(limit)
-    return [_serialize_order(order, include_measurements=include_measurements) for order in db.scalars(stmt)]
+    records = list(db.scalars(stmt))
+    with time_serialization():
+        return [_serialize_order(order, include_measurements=include_measurements) for order in records]
 
 
 @router.get("/production-notifications", response_model=list[ProductionNotificationRead])
@@ -768,11 +822,26 @@ def create_order(
         if existing_order is not None:
             return _serialize_order(existing_order)
 
+    creation_legacy_id = f"web-create:{payload.creation_key}" if payload.creation_key else None
+    if creation_legacy_id:
+        _lock_order_allocation(db, actor.tenant_id)
+        existing_id = db.scalar(_apply_order_scope(
+            select(Order.id).where(Order.legacy_id == creation_legacy_id, Order.branch_id == scoped_branch_id),
+            db, actor,
+        ))
+        if existing_id:
+            return _serialize_order(_get_order_or_404(db, actor, existing_id))
+
+    order_number = payload.order_number or (
+        _allocate_order_number(db, actor.tenant_id, payload.order_number_prefix)
+        if payload.order_number_prefix else f"ORD-{int(datetime.now(timezone.utc).timestamp())}"
+    )
     order = Order(
         tenant_id=actor.tenant_id,
         branch_id=scoped_branch_id,
+        legacy_id=creation_legacy_id,
         customer_id=payload.customer_id,
-        order_number=payload.order_number or f"ORD-{int(datetime.now(timezone.utc).timestamp())}",
+        order_number=order_number,
         order_date=payload.order_date,
         due_date=payload.due_date,
         status=payload.status,
@@ -829,6 +898,7 @@ def create_order(
             price_per_unit=item_payload.price_per_unit,
             item_index=item_payload.item_index,
             note=item_payload.note,
+            cut_sheet_note=item_payload.cut_sheet_note,
             is_cut=item_payload.is_cut,
             quality=item_payload.quality,
             completed_quantity=item_payload.completed_quantity,

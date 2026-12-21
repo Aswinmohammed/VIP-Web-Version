@@ -204,6 +204,7 @@ class OrderItemInput(BaseModel):
     item_index: int = 0
     measurements: list[MeasurementValueInput] = Field(default_factory=list)
     note: str | None = None
+    cut_sheet_note: str | None = None
     is_cut: bool = False
     quality: str | None = None
     completed_quantity: int = 0
@@ -225,6 +226,7 @@ class OrderItemRead(ORMModel):
     price_per_unit: Decimal
     item_index: int = 0
     note: str | None
+    cut_sheet_note: str | None = None
     is_cut: bool
     quality: str | None
     completed_quantity: int
@@ -382,6 +384,8 @@ class OrderCreate(BaseModel):
     branch_id: uuid.UUID | None = None
     customer_id: uuid.UUID
     order_number: str | None = None
+    order_number_prefix: str | None = Field(default=None, pattern=r"^(?:[A-Z0-9]{1,64}-)?ORD-$")
+    creation_key: str | None = Field(default=None, pattern=r"^[A-Za-z0-9-]{16,80}$")
     order_date: date
     due_date: date | None = None
     status: OrderStatus = OrderStatus.PENDING
@@ -639,6 +643,7 @@ class EmployeeCreate(BaseModel):
     branch_piece_rate_history: list[BranchPieceRateInput] = Field(default_factory=list)
     manager_daily_rate_history: list[BranchPieceRateInput] = Field(default_factory=list)
     manager_order_rate: Decimal = Field(default=Decimal("0.00"), ge=0)
+    hourly_rate: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
     manager_settlements: list[ManagerSettlementInput] = Field(default_factory=list)
     joined_date: date | None = None
     work_logs: list[EmployeeWorkLogInput] = Field(default_factory=list)
@@ -692,6 +697,7 @@ class EmployeeRead(ORMModel):
     branch_piece_rate_history: list[BranchPieceRateRead] = Field(default_factory=list)
     manager_daily_rate_history: list[BranchPieceRateRead] = Field(default_factory=list)
     manager_order_rate: Decimal = Decimal("0.00")
+    hourly_rate: Decimal | None = None
     manager_settlements: list[ManagerSettlementRead] = Field(default_factory=list)
     joined_date: date | None
     created_at: datetime | None = None
@@ -712,6 +718,7 @@ class EmployeeAttendanceRead(BaseModel):
     attendance_date: date
     check_in_at: datetime | None = None
     check_out_at: datetime | None = None
+    hourly_rate: Decimal | None = None
     worked_days: int = 0
 
 
@@ -723,6 +730,10 @@ class EmployeeAttendanceCheckInInput(BaseModel):
 class EmployeeAttendanceCheckOutInput(BaseModel):
     attendance_date: date | None = None
     check_out_at: datetime | None = None
+
+
+class EmployeeHourlyRateInput(BaseModel):
+    hourly_rate: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
 
 
 class TodayCheckedInEmployeeRead(BaseModel):

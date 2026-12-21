@@ -115,6 +115,8 @@ class Tenant(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     code: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    quick_note_suggestions: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    customer_locations: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
 
     branches: Mapped[list["Branch"]] = relationship(back_populates="tenant", cascade="all, delete-orphan")
     users: Mapped[list["User"]] = relationship(back_populates="tenant", cascade="all, delete-orphan")
@@ -219,6 +221,7 @@ class OrderItem(UUIDPrimaryKeyMixin, TimestampMixin, BranchScopedMixin, LegacyId
     price_per_unit: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
     item_index: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cut_sheet_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     is_cut: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     quality: Mapped[str | None] = mapped_column(String(120), nullable=True)
     completed_quantity: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -409,6 +412,7 @@ class Employee(UUIDPrimaryKeyMixin, TimestampMixin, BranchScopedMixin, LegacyIdM
     branch_piece_rate_history: Mapped[list[dict[str, object]] | None] = mapped_column(JSON, nullable=True)
     manager_daily_rate_history: Mapped[list[dict[str, object]] | None] = mapped_column(JSON, nullable=True)
     manager_order_rate: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0.00"), nullable=False)
+    hourly_rate: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
     manager_settlements: Mapped[list[dict[str, object]] | None] = mapped_column(JSON, nullable=True)
     joined_date: Mapped[date | None] = mapped_column(Date, nullable=True)
 
@@ -463,6 +467,7 @@ class EmployeeAttendance(UUIDPrimaryKeyMixin, TimestampMixin, BranchScopedMixin,
     attendance_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
     check_in_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     check_out_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    hourly_rate: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
     created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     checked_out_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
 

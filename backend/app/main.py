@@ -19,6 +19,7 @@ from backend.app.core.config import get_settings
 from backend.app.database import SessionLocal, engine, get_db
 from backend.app.models import Base, DressCatalogItem, EmployeeAttendance, OrderStatus, SmsCampaign, SmsLog, SmsSettings, SmsTemplate, SupplierCheque
 from backend.app.services.files import save_json_backup, save_pdf_export
+from backend.app.services.performance import request_metrics
 from backend.app.services.sms import process_sms_queue
 from backend.app.dependencies import AuthenticatedActor, get_current_actor
 from sqlalchemy import event
@@ -860,23 +861,19 @@ def ensure_master_admin_rls_visibility() -> None:
                         f"""
                         CREATE POLICY {policy_name} ON {table_name}
                             USING (
-                                NULLIF(current_setting('app.current_role', true), '') = 'master_admin'
-                                OR (
-                                    tenant_id::text = NULLIF(current_setting('app.current_tenant_id', true), '')
-                                    AND (
-                                        NULLIF(current_setting('app.is_production_hub', true), '') = 'true'
-                                        OR branch_id::text = NULLIF(current_setting('app.current_branch_id', true), '')
-                                    )
+                                tenant_id::text = NULLIF(current_setting('app.current_tenant_id', true), '')
+                                AND (
+                                    NULLIF(current_setting('app.current_role', true), '') = 'master_admin'
+                                    OR NULLIF(current_setting('app.is_production_hub', true), '') = 'true'
+                                    OR branch_id::text = NULLIF(current_setting('app.current_branch_id', true), '')
                                 )
                             )
                             WITH CHECK (
-                                NULLIF(current_setting('app.current_role', true), '') = 'master_admin'
-                                OR (
-                                    tenant_id::text = NULLIF(current_setting('app.current_tenant_id', true), '')
-                                    AND (
-                                        NULLIF(current_setting('app.is_production_hub', true), '') = 'true'
-                                        OR branch_id::text = NULLIF(current_setting('app.current_branch_id', true), '')
-                                    )
+                                tenant_id::text = NULLIF(current_setting('app.current_tenant_id', true), '')
+                                AND (
+                                    NULLIF(current_setting('app.current_role', true), '') = 'master_admin'
+                                    OR NULLIF(current_setting('app.is_production_hub', true), '') = 'true'
+                                    OR branch_id::text = NULLIF(current_setting('app.current_branch_id', true), '')
                                 )
                             )
                         """
@@ -903,15 +900,6 @@ def ensure_order_constraints_and_indexes() -> None:
             END IF;
         END $$;
         """,
-        "CREATE INDEX IF NOT EXISTS idx_customers_tenant_branch_name ON customers (tenant_id, branch_id, name)",
-        "CREATE INDEX IF NOT EXISTS idx_orders_tenant_branch_date ON orders (tenant_id, branch_id, order_date)",
-        "CREATE INDEX IF NOT EXISTS idx_orders_tenant_status ON orders (tenant_id, status)",
-        "CREATE INDEX IF NOT EXISTS idx_inventory_items_tenant_barcode ON inventory_items (tenant_id, barcode_value)",
-        "CREATE INDEX IF NOT EXISTS idx_inventory_items_tenant_name ON inventory_items (tenant_id, name)",
-        "CREATE INDEX IF NOT EXISTS idx_material_sales_sale_date ON material_sales (sale_date)",
-        "CREATE INDEX IF NOT EXISTS idx_material_sale_items_inventory_id ON material_sale_items (inventory_item_id)",
-        "CREATE INDEX IF NOT EXISTS idx_sms_logs_tenant_created_status ON sms_logs (tenant_id, created_at, status)",
-        "CREATE INDEX IF NOT EXISTS idx_sms_logs_status_scheduled ON sms_logs (status, scheduled_at)",
         "CREATE EXTENSION IF NOT EXISTS pg_trgm",
         "CREATE INDEX IF NOT EXISTS idx_customers_name_trgm ON customers USING gin (name gin_trgm_ops)",
         "CREATE INDEX IF NOT EXISTS idx_orders_number_trgm ON orders USING gin (order_number gin_trgm_ops)",
@@ -1000,6 +988,8 @@ async def log_requests(request: Request, call_next):
     request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
     request.state.request_id = request_id
     start_time = time.perf_counter()
+    metrics = {"queries": 0, "db_ms": 0.0, "serialize_ms": 0.0} if settings.performance_diagnostics else None
+    metrics_token = request_metrics.set(metrics)
     try:
         response = await call_next(request)
     except Exception:
@@ -1012,9 +1002,17 @@ async def log_requests(request: Request, call_next):
             elapsed_ms,
         )
         raise
+    finally:
+        request_metrics.reset(metrics_token)
 
     elapsed_ms = (time.perf_counter() - start_time) * 1000
     response.headers["X-Request-ID"] = request_id
+    if metrics is not None:
+        response.headers["Server-Timing"] = (
+            f"app;dur={elapsed_ms:.2f}, db;dur={metrics['db_ms']:.2f}, "
+            f"serialize;dur={metrics['serialize_ms']:.2f}"
+        )
+        response.headers["X-DB-Query-Count"] = str(metrics["queries"])
     if response.status_code >= 500:
         logger.error(
             "Server error response request_id=%s method=%s path=%s status=%s elapsed_ms=%.2f",
