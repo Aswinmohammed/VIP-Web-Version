@@ -43,6 +43,7 @@ import {
   fetchCloudCustomers,
   fetchCloudInventory,
   fetchCloudOrders,
+  fetchAllCloudOrders,
   fetchCloudMaterialSales,
   fetchCloudSuppliers,
   getCloudInvoiceUrl,
@@ -543,13 +544,14 @@ const App: React.FC = () => {
     }
   }, []);
 
-  const getScopeCacheKey = useCallback((dataset: CloudDataset, scope: CloudScope) => {
+  const getScopeCacheKey = useCallback((dataset: CloudDataset, scope: CloudScope, targetPage: Page) => {
     const filterValue = dataset === 'customers'
       ? scope.customerDataBranchFilter
       : dataset === 'orders'
         ? scope.orderDataBranchFilter
         : scope.branchFilter;
-    return filterValue || 'all';
+    const key = filterValue || 'all';
+    return dataset === 'orders' && targetPage === 'Due Orders' ? `${key}:due` : key;
   }, []);
 
   const writeDatasetCache = useCallback((dataset: CloudDataset, cacheKey: string, data: DatasetCacheEntry[CloudDataset]) => {
@@ -606,12 +608,15 @@ const App: React.FC = () => {
     };
   }, []);
 
-  const fetchDataset = useCallback(async (dataset: CloudDataset, token: string, scope: CloudScope) => {
+  const fetchDataset = useCallback(async (dataset: CloudDataset, token: string, scope: CloudScope, targetPage: Page) => {
     switch (dataset) {
       case 'customers':
         return fetchCloudCustomers(token, scope.customerDataBranchFilter);
       case 'orders':
-        return fetchCloudOrders(token, scope.orderDataBranchFilter);
+        // Reports and dashboard need the complete history. Keep each response
+        // bounded, and fetch only due orders for the Due Orders page.
+        return fetchAllCloudOrders(token, scope.orderDataBranchFilter,
+          targetPage === 'Due Orders' ? { statusFilter: 'Due' } : {});
       case 'inventory':
         return fetchCloudInventory(token, scope.branchFilter);
       case 'expenses':
@@ -700,7 +705,7 @@ const App: React.FC = () => {
     let allCached = true;
     let hasAppliedCachedData = false;
     for (const dataset of datasets) {
-      const cacheKey = getScopeCacheKey(dataset, scope);
+      const cacheKey = getScopeCacheKey(dataset, scope, targetPage);
       activeDatasetCacheKeysRef.current[dataset] = cacheKey;
       const cached = readDatasetCache(dataset, cacheKey);
       if (cached) {
@@ -731,8 +736,8 @@ const App: React.FC = () => {
       const fetchEpoch = mutationEpochRef.current;
       const loadedEntries = await Promise.allSettled(
         datasets.map(async (dataset) => {
-          const cacheKey = getScopeCacheKey(dataset, scope);
-          const data = await fetchDataset(dataset, token, scope);
+          const cacheKey = getScopeCacheKey(dataset, scope, targetPage);
+          const data = await fetchDataset(dataset, token, scope, targetPage);
           if (!hasPendingLocalSync() && mutationEpochRef.current === fetchEpoch &&
               activeDatasetCacheKeysRef.current[dataset] === cacheKey) {
             writeDatasetCache(dataset, cacheKey, data as DatasetCacheEntry[CloudDataset]);
